@@ -1,7 +1,7 @@
 ============================= test session starts =============================
-platform win32 -- Python 3.12.10, pytest-9.2.0, pluggy-1.7.0 -- E:\AAA Siva Yasa Nov 2026\Satvik\p2a-fingate\.venv\Scripts\python.exe
+platform win32 -- Python 3.12.10, pytest-9.2.0, pluggy-1.7.0 -- E:\p2a-fingate\.venv\Scripts\python.exe
 cachedir: .pytest_cache
-rootdir: e:\AAA Siva Yasa Nov 2026\Satvik\p2a-fingate
+rootdir: e:\p2a-fingate
 plugins: anyio-4.16.0, platformdirs-4.16.0
 collecting ... collected 17 items
 
