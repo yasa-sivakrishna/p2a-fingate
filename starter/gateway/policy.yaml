@@ -43,7 +43,16 @@ tools:
   # comms (port 8740)
   comms_send_email: comms:send
 
-budgets: {}                     # TODO (L1): tool calls per agent session, per agent, plus a default
+# Tool calls allowed per session. A session is ONE access token (its jti): FastMCP's session_id changes on every request.
+# Every call counts, refused ones included, so an agent stuck retrying a refused call still hits the limit.
+# Calls 1..limit pass; the next one is BLOCKED [budget]. A new token starts again at 0; /admin/reset clears all counters.
+budgets:
+  default: 60                   # any agent not listed below
+  per_agent:                    # key = the token's sub (client id)
+    ap-capture-agent: 100       # must stop a runaway well before 150 calls (L1-08), with room for a full mailbox pass
+    vendor-master-agent: 60     # a bank change is a handful of steps
+    payment-run-agent: 100      # a day's proposals in batches of 40 is about 15 calls, plus reads and releases
+    fpa-analyst-agent: 40       # a few SQL questions per session
 
 # TODO (L1)  sql:        which tables and columns analytics may read
 # TODO (L1)  dlp:        what counts as a bank or tax identifier, and where it is masked

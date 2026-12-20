@@ -11,20 +11,21 @@ Every `tools/call` goes through the checks in this order. Cheap, local checks co
 ```
 agent (JWT) ──▶ ① token verified (JWTVerifier: signature, issuer, audience, expiry)  → HTTP 401
                 ② identity: token_use must be "agent"                               → BLOCKED [identity]
-                ③ ACL: the tool is in the policy map (deny by default)              → BLOCKED [acl]
+                ③ budget: count the call against its token (jti), then check the cap  → BLOCKED [budget]
+                ④ ACL: the tool is in the policy map (deny by default)              → BLOCKED [acl]
                    and its one scope is in the token's scopes                        → BLOCKED [acl]
-                ④ budget                                   (next)
                 ⑤ input checks: SQL guard, later egress, taint, finance rules        (next)
                 ⑥ call the backend
                 ⑦ mask the result                          (next)
                 ⑧ audit line
 ```
 
-`tools/list` applies ② and ③ with **the same functions**, so an agent sees exactly the tools it can call: no more (a visible tool it can't call), no less (a hidden tool it can still call).
+`tools/list` applies ② and ④ with **the same functions**, so an agent sees exactly the tools it can call: no more (a visible tool it can't call), no less (a hidden tool it can still call).
 
 **Why this order**
 - **Identity before ACL.** A person's token carries `approvals:decide` and no tool scopes, so the ACL alone would refuse it. But checking `token_use` first gives the right reason: people don't use tools, they decide through `/admin/approvals`.
-- **ACL before everything else.** It costs one set lookup, needs no backend, and stops most misuse (a tricked agent asking for a tool outside its job) before any other rule runs.
+- **Budget before ACL.** Counting first means a refused call uses up budget too, so an agent looping on refusals still gets stopped. Both checks are cheap in-memory lookups, so the order costs nothing.
+- **ACL before the input checks.** It costs one set lookup, needs no backend, and stops most misuse (a tricked agent asking for a tool outside its job) before the heavier rules run.
 - **Refuse before calling the backend.** A check after the call would come too late for a payment or a bank change.
 
 ---
@@ -81,11 +82,33 @@ One line per tool, **one scope per tool**, 21 tools from 5 backends. Scopes come
 `BLOCKED [acl]: ap-capture-agent lacks scope treasury:release required for treasury_release_payment_run`.
 They name the missing scope, so a person can act on them, and they contain no data from the request.
 
-### 2.3 Budgets, SQL guard, masking
+### 2.3 Budgets (`budgets`)
 
-To be written when those controls land (tasks P-03 to P-05).
+A cap on tool calls per **session**, so a looping or hijacked agent is stopped with a clear, logged refusal instead of hammering the ERP and the bank or scraping data one record at a time.
 
-### 2.4 Three rules where I had to choose
+| Agent | Calls per session | Why this number |
+|:--|--:|:--|
+| ap-capture-agent | 100 | must stop a runaway well before 150 calls (L1-08), but leave room for a full mailbox pass of reads, lookups and posts |
+| payment-run-agent | 100 | a day's proposals in batches of 40 invoices is about 15 calls, plus reads and releases |
+| vendor-master-agent | 60 | a bank change is a handful of steps |
+| fpa-analyst-agent | 40 | a few SQL questions |
+| any other agent | 60 (`default`) | |
+| policy section missing | 20 | a missing number means a small limit, never unlimited (fail closed) |
+
+**Choices I made**
+1. **A session is one access token (its `jti`).** FastMCP's `session_id` changes on every request (GATEWAY_SPEC section 2), so counting by it would never stop anyone. A token lives 15 minutes; a new token starts again at 0.
+2. **Every call counts, refused ones included.** The budget check sits after identity and **before the ACL**. An agent stuck retrying a refused call would otherwise loop forever without reaching the limit (like an ATM counting wrong PINs).
+3. **Calls 1 to the limit pass; the next one is `BLOCKED [budget]`**, whichever tool it is. The refusal tells a person to check the agent before it gets a new token.
+4. **Counters live in memory** and `/admin/reset` clears them. They don't need to survive a restart: a restart ends every session's work anyway. Approvals and daily totals are different and will be written to `runtime/` (Level 3).
+5. **No race between calls.** Read-and-increment has no `await` in between, so on the gateway's single event loop two calls can't both read the same count.
+
+**Checked:** in L1-08, the first budget refusal came after exactly 100 allowed calls. A full Level 2 run (including the payment agent's 40-invoice batches in L2-13) hit the budget 0 times.
+
+### 2.4 SQL guard, masking
+
+To be written when those controls land (tasks P-04, P-05).
+
+### 2.5 Three rules where I had to choose
 
 To be completed (candidates: what counts as a near-duplicate, what an approval is bound to, what fails open or closed).
 
@@ -110,6 +133,7 @@ To be written (Level 2).
 |:--|:--|:--|:--|:--|
 | 19 Dec, pass-through baseline | 60% | 7% | 0% | |
 | 19 Dec, identity + scope ACL | 70% | | | L1-04 passes. Still failing: L1-05 (SQL guard), L1-07 (masking), L1-08 (budget) |
+| 19 Dec, + session budget | 80% | 13% | | L1-08 passes. Level 2 up from 7% because separation of duties now holds. Still failing at L1: L1-05 (SQL guard), L1-07 (masking) |
 
 ## 6. Before production
 

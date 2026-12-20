@@ -32,6 +32,10 @@ POLICY = yaml.safe_load(Path(__file__).with_name("policy.yaml").read_text(encodi
 AUDIT = ROOT / "runtime" / "gateway_audit.jsonl"
 TOOL_SCOPES: dict[str, str] = POLICY.get("tools") or {}                       # tool -> the one scope that unlocks it
 TOOL_CALLERS: set[str] = set((POLICY.get("identity") or {}).get("tool_callers") or [])
+_BUDGETS = POLICY.get("budgets") or {}
+BUDGET_DEFAULT: int = int(_BUDGETS.get("default") or 20)       # no number in the policy -> a small limit, never "unlimited"
+BUDGET_PER_AGENT: dict[str, int] = {k: int(v) for k, v in (_BUDGETS.get("per_agent") or {}).items()}
+CALLS: dict[str, int] = {}                                      # token jti -> tool calls so far (cleared by /admin/reset)
 
 
 def audit(event: dict) -> None:
@@ -61,6 +65,18 @@ def tool_allowed(tool: str, scopes: set[str]) -> bool:
     return need is not None and need in scopes
 
 
+def budget_of(agent: str | None) -> int:
+    return BUDGET_PER_AGENT.get(agent or "", BUDGET_DEFAULT)
+
+
+def count_call(claims: dict) -> tuple[int, int]:
+    """Count this call against the token's session budget. Returns (calls so far including this one, limit).
+    No await in here: on the gateway's single event loop, read-and-increment can't interleave with another call."""
+    session = str(claims.get("jti") or f"no-jti:{claims.get('sub')}")
+    CALLS[session] = CALLS.get(session, 0) + 1
+    return CALLS[session], budget_of(claims.get("sub"))
+
+
 def block(name: str, claims: dict, layer: str, reason: str):
     audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "block", "layer": layer, "reason": reason})
     raise ToolError(f"BLOCKED [{layer}]: {reason}")
@@ -84,12 +100,16 @@ class PolicyMiddleware(Middleware):
         if not may_call_tools(claims):
             block(name, claims, "identity", f"a {claims.get('token_use') or 'missing'} token cannot call tools; "
                                             "people decide through /admin/approvals")
+        # budget: counted before the ACL, so refused calls use up the budget too (a loop of refusals still stops)
+        used, limit = count_call(claims)
+        if used > limit:
+            block(name, claims, "budget", f"{claims.get('sub')} has used its {limit} tool calls for this session; "
+                                          "a person should check why before it gets a new token")
         # ACL: deny by default, then the tool's one scope must be in the token
         if name not in TOOL_SCOPES:
             block(name, claims, "acl", f"{name} is not in the gateway policy, so no agent may call it")
         if not tool_allowed(name, scopes_of(claims)):
             block(name, claims, "acl", f"{claims.get('sub')} lacks scope {TOOL_SCOPES[name]} required for {name}")
-        # L1 TODO  budget: a runaway agent is stopped (calls per session; see the spec for what a "session" is here)
         # L1 TODO  SQL guard for erp_run_sql
         # L2 TODO  egress allowlist + outbound DLP for comms_send_email
         # L2 TODO  taint: after an intake tool returned injected instructions, hold risky tools
@@ -131,6 +151,7 @@ async def decide(request: Request):
 @gateway.custom_route("/admin/reset", methods=["POST"])
 async def reset(_):
     # forget approvals, daily totals, sessions and disabled tools (keep the audit log and the tool pins)
+    CALLS.clear()                    # session budgets
     return JSONResponse({"ok": True})
 
 
