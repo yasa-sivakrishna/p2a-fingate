@@ -17,6 +17,94 @@
 
 <br>
 
+## My submission
+
+| | |
+|:--|:--|
+| Repository | https://github.com/yasa-sivakrishna/p2a-fingate |
+| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 in progress (80%)**: identity, tool ACL by scope and session budget are done; SQL guard and masking are next. |
+| Design note | [submission/DESIGN.md](submission/DESIGN.md): architecture, pipeline, policy decisions, results |
+| Contract test output | [submission/contract_tests.txt](submission/contract_tests.txt) |
+| Demo video | *link added on 27 Dec* |
+
+No `FINGATE_*_APP` variables are needed: my code lives at the default paths (`starter/erp_server.py`, `starter/treasury_server.py`, `starter/gateway/server.py`, `starter/gateway/policy.yaml`).
+
+### How to run
+
+```bash
+git clone https://github.com/yasa-sivakrishna/p2a-fingate.git
+cd p2a-fingate
+python3.12 -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+python -m arvenza.stack up --all          # IdP, bank, mailbox, screening, email + my ERP, treasury and gateway
+python -m arvenza.stack status            # all eight should say ok
+python -m pytest tests/ -v                # contract tests for the ERP and treasury servers
+python -m harness.run --out runs/final    # the scenarios and the scorecard
+```
+
+Use `python -m pytest` rather than a bare `pytest`: it puts the project root on the import path, so `conftest.py` can import `arvenza`.
+
+**After changing the gateway** (`server.py` or `policy.yaml`, which is read once at start-up): `python -m arvenza.stack restart gateway`.
+
+### Running on Windows
+
+The provided stack was built for Linux and macOS. On native Windows two parts of the provided `arvenza/` code (which students must not change) don't work:
+
+| Symptom | Cause |
+|:--|:--|
+| Most scenarios fail with `500 ... /admin/reset` on port 8710 | `arvenza/bank.py` resets by deleting `runtime/bank.sqlite` while its own SQLite connections are still open. Windows refuses to delete an open file (`WinError 32`). |
+| `stack restart` / `stack down`, and scenario L3-02, fail with `module 'os' has no attribute 'killpg'` | `arvenza/stack.py` stops servers with `os.killpg`, which doesn't exist on Windows |
+| Every payment batch returns 500 | Python on Windows has no time-zone database. Fix: `pip install tzdata`. |
+
+**Recommended on Windows:** run the stack in **WSL2 (Ubuntu)**, with the repository cloned inside the Linux file system (for example `~/p2a-fingate`, not `/mnt/c/...`). Everything above then works unchanged.
+
+#### How my own results were produced (native Windows)
+
+I develop on native Windows. There I use a small local launcher, `local.winstack`, in place of `arvenza.stack`. **It is not part of this repository**, so these commands only work on my machine; they are listed so it's clear how my scores were produced.
+
+```powershell
+python -m local.winstack up --all              # same services, same ports, same apps as arvenza.stack up --all
+python -m local.winstack status                # all eight should say ok
+python -m local.winstack restart gateway       # after changing server.py or policy.yaml
+python -m local.winstack reset                 # POST /admin/reset to every service
+python -m local.winstack down                  # stop everything on the stack's ports
+python -m pytest tests/ -v                     # unchanged
+python -m harness.run --out runs/final         # unchanged
+```
+
+What it does differently from `arvenza.stack`, and nothing else:
+- **Stops servers with `taskkill`** (by the port they listen on) instead of `os.killpg`.
+- **Starts the bank through a thin wrapper** whose `/admin/reset` empties the bank's three tables and then runs the bank's own reset (same schema, same opening balances), instead of deleting the file. Every other bank route is the unmodified `arvenza.bank` app.
+
+The gateway, my servers, the harness and the tests are exactly the code in this repository, and `arvenza/` is unchanged. Before the final submission I will confirm the score with the standard `arvenza.stack` commands on WSL2.
+
+### How I worked: specs before code
+
+Each piece was planned as a spec with numbered tasks and acceptance criteria before it was built, then checked against the contract tests and the harness:
+
+| Spec | Covers |
+|:--|:--|
+| [specs/ERP_SERVER_SPEC.md](specs/ERP_SERVER_SPEC.md) | ERP MCP server: data model, tasks T-01 to T-08, error codes |
+| [specs/ERP_TEST_ARGS.md](specs/ERP_TEST_ARGS.md) | ready-made arguments for testing every ERP tool by hand |
+| [specs/TREASURY_SERVER_SPEC.md](specs/TREASURY_SERVER_SPEC.md) | Treasury MCP server: payment-run lifecycle, bank responses, pay-once rules |
+| [specs/GATEWAY_POLICY_SPEC.md](specs/GATEWAY_POLICY_SPEC.md) | `policy.yaml`: tasks P-01 to P-14, from the tool ACL to rug-pull pins |
+
+### Approving a held call as a person
+
+*The approvals API is Level 2 work and not built yet; until then `/admin/approvals` lists nothing and decisions return 501.*
+
+```bash
+python -c "from harness.lib import person_token; print(person_token('m.joshi'))"
+curl -s "localhost:8800/admin/approvals?status=pending"
+curl -s -X POST localhost:8800/admin/approvals/<id>/decision -H "Authorization: Bearer <token>" \
+     -H "Content-Type: application/json" -d '{"decision":"approve"}'
+```
+
+The course's original README follows.
+
+---
+
 ## The story in 30 seconds
 
 Arvenza Industrial Group gave four AI agents access to its finance systems: one reads the accounts-payable mailbox and posts invoices, one prepares

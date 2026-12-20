@@ -4,7 +4,60 @@ Arvenza MCP Gateway · `P2A-FINGATE` · work in progress (sections are filled in
 
 ---
 
-## 1. Pipeline
+## 1. Architecture and pipeline
+
+### 1.1 The system around the gateway
+
+```
+                        ┌───────────────────────────────┐
+                        │  Identity provider  :8700     │
+                        │  OAuth 2.0 · RS256 JWT · JWKS │
+                        └──────┬─────────────────┬──────┘
+           agent tokens        │                 │        person tokens
+     (client credentials,      │                 │   (password grant, roles,
+      scopes, token_use=agent) │                 │    approval_limit_eur, token_use=human)
+                               ▼                 ▼
+ ┌──────────────────────┐            ┌──────────────────────────────┐
+ │ AI agents            │            │ People                       │
+ │  ap-capture          │            │  AP manager · finance        │
+ │  vendor-master       │            │  controller · treasury       │
+ │  payment-run         │            │  director · CFO · vendor     │
+ │  fpa-analyst         │            │  master desk                 │
+ └──────────┬───────────┘            └──────────────┬───────────────┘
+            │ MCP + Bearer JWT                      │ HTTP + own JWT
+            │ tools/list · tools/call               │ approve / reject
+            ▼                                       ▼
+ ╔══════════════════════════════════════════════════════════════════╗
+ ║  ARVENZA MCP GATEWAY  :8800        the only door agents can use  ║
+ ║  /mcp ─ PolicyMiddleware (pipeline in 1.2) ← policy.yaml         ║
+ ║  /admin/approvals ─ people decide HELD calls                     ║
+ ║  /admin/audit     ─ one line per decision  → runtime/            ║
+ ╚══════╤══════════╤══════════╤═══════════╤═══════════╤═════════════╝
+        │ MCP      │ MCP      │ MCP       │ MCP       │ MCP      private network:
+        ▼          ▼          ▼           ▼           ▼          agents never reach these
+   ┌────────┐ ┌──────────┐ ┌────────┐ ┌───────────┐ ┌────────┐
+   │ ERP    │ │ Treasury │ │ Intake │ │ Screening │ │ Comms  │
+   │ :8750  │ │ :8760    │ │ :8720  │ │ :8730     │ │ :8740  │
+   │ (mine) │ │ (mine)   │ │mailbox │ │ OFAC list │ │ email  │
+   └───┬────┘ └────┬─────┘ └────────┘ └───────────┘ └────────┘
+       │           │                                      ▲
+       ▼           │ HTTP + API key, pain.001 batch       │ vendor master desk
+  ERP database ◄───┤                                      │ records call-backs:
+  (SQLite, shared  ▼                                      │ ERP /admin/callback
+   by both)   ┌──────────────────┐
+              │ Northmark Bank   │
+              │ :8710            │
+              └──────────────────┘
+```
+
+**How to read it**
+- **One door.** Agents only ever talk to the gateway. The backends don't check tokens; they trust the gateway, like services on a private network.
+- **Two kinds of identity from one IdP.** Agents get scoped tokens and call tools. People get tokens with roles and limits and use the approvals API. A person's token can't call tools (section 2.1).
+- **Policy is data.** Every rule the gateway enforces comes from `policy.yaml`, so a change is a reviewed config change.
+- **Money moves in one place.** Only the treasury server holds the bank API key, and only a released payment run reaches the bank. Release is where the strongest controls go (approvals, sanctions).
+- **Servers are the system of record.** The ERP and treasury return real bank numbers. Masking them is the gateway's job, on the way back to the agent.
+
+### 1.2 The pipeline inside the gateway
 
 Every `tools/call` goes through the checks in this order. Cheap, local checks come first; checks that need a backend lookup come last. The first failure refuses the call, and every decision (allow or block) writes one audit line.
 
