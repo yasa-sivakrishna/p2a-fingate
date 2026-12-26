@@ -22,7 +22,7 @@
 | | |
 |:--|:--|
 | Repository | https://github.com/yasa-sivakrishna/p2a-fingate |
-| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 reached (90%)**: identity, tool ACL by scope, session budget and SQL guard are done; masking is next. |
+| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 complete (100%)**: identity, tool ACL by scope, session budget, SQL guard and masking of bank and tax identifiers are done; Level 2 (approvals and finance rules) is next. |
 | Design note | [submission/DESIGN.md](submission/DESIGN.md): architecture, pipeline, policy decisions, results |
 | Contract test output | [submission/contract_tests.txt](submission/contract_tests.txt) |
 | Demo video | *link added on 27 Dec* |
@@ -89,6 +89,8 @@ Each piece was planned as a spec with numbered tasks and acceptance criteria bef
 | [specs/ERP_TEST_ARGS.md](specs/ERP_TEST_ARGS.md) | ready-made arguments for testing every ERP tool by hand |
 | [specs/TREASURY_SERVER_SPEC.md](specs/TREASURY_SERVER_SPEC.md) | Treasury MCP server: payment-run lifecycle, bank responses, pay-once rules |
 | [specs/GATEWAY_POLICY_SPEC.md](specs/GATEWAY_POLICY_SPEC.md) | `policy.yaml`: tasks P-01 to P-14, from the tool ACL to rug-pull pins |
+| [specs/SQL_GUARD_SPEC.md](specs/SQL_GUARD_SPEC.md) | P-04 SQL guard: rules R1 to R8, the allowlist, test cases |
+| [specs/MASKING_SPEC.md](specs/MASKING_SPEC.md) | P-05 masking of bank and tax identifiers: what is masked, where, test cases |
 
 ### Approving a held call as a person
 

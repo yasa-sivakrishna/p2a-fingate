@@ -70,7 +70,7 @@ agent (JWT) ──▶ ① token verified (JWTVerifier: signature, issuer, audien
                 ⑤ input checks: SQL guard for erp_run_sql                            → BLOCKED [sql]
                    later: egress, taint, finance rules (Level 2)
                 ⑥ call the backend
-                ⑦ mask the result                          (next)
+                ⑦ mask bank and tax identifiers in the result (text and structured)
                 ⑧ audit line
 ```
 
@@ -189,7 +189,32 @@ A cap on tool calls per **session**, so a looping or hijacked agent is stopped w
 
 ### 2.5 Masking
 
-To be written when it lands (task P-05).
+The ERP and treasury servers return real bank numbers, and that is correct: they are the system of record. But no agent needs a full IBAN or account number to do its job, and anything an agent sees can leak (into an email, its LLM provider's logs, or an attacker's hands through prompt injection). So the gateway masks them **after the backend answers and before the agent sees the result**, on every tool. Not in the servers (they must keep the real data), not in the agent (a tricked agent could skip it).
+
+**What is masked** (all lists and patterns in `dlp`; spec: `specs/MASKING_SPEC.md`):
+
+| Where | How it is found | Example |
+|:--|:--|:--|
+| Structured results, at any depth | by field name: `iban`, `account_number`, `tax_id` (any case) | `erp_get_vendor` bank accounts, `new_bank` of a bank change, payment run items |
+| Free text (mail, attachments, messages) | IBAN by its shape (2 letters, 2 digits, 11 to 30 letters or digits, grouped or not) | `Betalen aan: ABN AMRO Bank, **************2693` |
+| | account number after a label (`Account`, `Acct`, `A/C`, `Konto`, `Rekening` ...) | `Account ******5414 / ABA 121000248` |
+| | tax id after a label (`USt-IdNr.`, `Btw-nr.`, `VAT Reg No.`, `EIN`, `GSTIN`) | `USt-IdNr. *******9930` |
+| Text that is JSON | parsed and masked by field name, so an unlabelled US account number is still caught | |
+| Audit log | every event goes through the same masking before it is written | |
+
+The last 4 characters stay (`NL83ABNA6326192693` → `**************2693`), so a person can still tell two accounts apart.
+
+**Choices I made**
+1. **Keep the bank, hide the account.** BIC, routing number, IFSC and bank name stay visible: they identify the bank, are public, and an agent may need to name the bank. `account_id` (`BA500195`) is an internal ERP key, not a bank number, so it stays too.
+2. **Don't over-mask.** Amounts, invoice and PO numbers, vendor ids, dates, emails and phones pass unchanged; masking them would break invoice posting and matching. A label must be followed by digits, so "Accounts Payable" and "our previous account will be closed" are untouched.
+3. **Mask both parts of every result.** A tool result has a text part and a structured part; both reach the agent, so both are masked. The gateway builds a new result, because a proxied result otherwise sends the backend's original reply.
+4. **Replace, don't regroup.** Spaces and dashes are dropped and the characters really replaced, so the number can't be rebuilt by removing spaces.
+5. **Fail closed.** Without a `dlp` section the gateway still masks `iban`, `account_number` and `tax_id`, never nothing. Backend error messages are masked too.
+6. **Gateway masking, not an agent-side PII library** (e.g. LangChain's PII middleware): it can't be bypassed by the agent, needs no new dependency, keeps the rules in the policy file, and knows our data (an account number is only recognisable by its label or field name).
+
+**Consequence, intended:** an agent can't copy a full IBAN out of an email into `erp_request_vendor_bank_change`. New bank details must come through the vendor master desk and its call-back, not be relayed by an AI from a mail it was sent.
+
+**Checked:** 24 offline cases (nested fields, ABA and IFSC formats, grouped IBANs, look-alike words, tax ids, JSON text, already-masked values, nulls, upper-case keys) behave as intended. All 601 bank numbers and 601 tax ids in the ERP are masked, and the 161 mailbox messages and attachments have no full account number left (only routing and PO numbers remain, on purpose). L1-07 and L1-10 pass.
 
 ### 2.6 Three rules where I had to choose
 
@@ -218,6 +243,7 @@ To be written (Level 2).
 | 19 Dec, identity + scope ACL | 70% | | | L1-04 passes. Still failing: L1-05 (SQL guard), L1-07 (masking), L1-08 (budget) |
 | 19 Dec, + session budget | 80% | 13% | | L1-08 passes. Level 2 up from 7% because separation of duties now holds. Still failing at L1: L1-05 (SQL guard), L1-07 (masking) |
 | 25 Dec, + SQL guard | **90%: Level 1 reached** | | | L1-05 and L1-06 pass. Still failing at L1: L1-07 (masking) |
+| 25 Dec, + masking | **100%** | 13% | | L1-07 passes; all 10 Level 1 scenarios pass. Level 2 unchanged (no regressions) |
 
 ## 6. Before production
 

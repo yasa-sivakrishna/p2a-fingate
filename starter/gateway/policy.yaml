@@ -113,7 +113,19 @@ sql:
     - requested_by
     # not needed for analytics
     - source_message_id
-# TODO (L1)  dlp:        what counts as a bank or tax identifier, and where it is masked
+
+# What counts as a bank or tax identifier. Masked in every tool result (text and structured) before an agent sees it,
+# and in anything the gateway logs. Keeps the last characters so people can still tell accounts apart.
+# BIC, routing number, IFSC and bank name stay visible: they name the bank, not the account. (specs/MASKING_SPEC.md)
+dlp:
+  keep_last: 4
+  mask_char: "*"
+  fields: [iban, account_number, tax_id]          # JSON keys masked at any depth (case-insensitive)
+  iban_pattern: '(?<![A-Z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?(?![A-Z0-9])'
+  account_labels: [account, acct, "a/c", konto, kontonummer, rekening, rekeningnummer]
+  account_digits: [4, 18]                         # a labelled account number: min and max digits
+  tax_labels: ["ust-idnr", "btw-nr", "vat reg no", "vat no", "vat number", "vat id", "vat", "ein", "gstin", "tax id"]
+  apply_to: [results, audit]                      # Level 2 adds: outbound email
 # TODO (L2)  egress:     who an agent may email
 # TODO (L2)  injection:  what to look for in mailbox content, and which tools to hold after it
 # TODO (L2)  invoice_posting, bank_change, payments: the approval matrix as rules

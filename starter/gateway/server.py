@@ -24,6 +24,7 @@ from fastmcp.server import create_proxy
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware
+from fastmcp.tools.base import ToolResult
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -45,11 +46,34 @@ SQL_DENIED_KEYWORDS: set[str] = set(_SQL.get("denied_keywords") or [])
 SQL_ALLOWED_TABLES: set[str] = set((_SQL.get("allowed") or {}).keys())
 SQL_DENIED_TABLES: set[str] = set(_SQL.get("denied_tables") or [])
 SQL_DENIED_COLUMNS: set[str] = set(_SQL.get("denied_columns") or [])
+_DLP = POLICY.get("dlp") or {}                                  # no section -> safe defaults, never "no masking"
+DLP_KEEP: int = int(_DLP.get("keep_last") if _DLP.get("keep_last") is not None else 4)
+DLP_CHAR: str = str(_DLP.get("mask_char") or "*")
+DLP_FIELDS: set[str] = {f.lower() for f in (_DLP.get("fields") or ["iban", "account_number", "tax_id"])}
+DLP_IBAN = re.compile(_DLP.get("iban_pattern")
+                      or r"(?<![A-Z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?(?![A-Z0-9])")
+_ACCT_MIN, _ACCT_MAX = (_DLP.get("account_digits") or [4, 18])
+_ACCT_LABELS = _DLP.get("account_labels") or ["account", "acct", "a/c", "konto", "kontonummer", "rekening", "rekeningnummer"]
+_TAX_LABELS = _DLP.get("tax_labels") or ["ust-idnr", "btw-nr", "vat reg no", "vat no", "vat number", "vat id", "vat", "ein",
+                                         "gstin", "tax id"]
+
+
+def _labels(labels: list[str]) -> str:
+    """Longest first, so 'kontonummer' wins over 'konto'; a space in a label matches any run of spaces."""
+    return "|".join(re.escape(x).replace(r"\ ", r"\s+") for x in sorted(labels, key=len, reverse=True))
+
+
+# label (any case), optional No./Number/Nr./#, optional ':', then the number: the label must be followed by digits
+DLP_ACCOUNT = re.compile(rf"(?i:\b(?:{_labels(_ACCT_LABELS)}))(?i:\s*(?:no\.?|number|nr\.?|\#))?\s*[:.]?\s*"
+                         rf"(\d(?:[ -]?\d){{{int(_ACCT_MIN) - 1},{int(_ACCT_MAX) - 1}}})(?!\d)")
+# label (any case), then an upper-case value of 6+ characters holding at least one digit ('ein Problem' is not a tax id)
+DLP_TAX = re.compile(rf"(?i:\b(?:{_labels(_TAX_LABELS)}))\.?\s*[:.]?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{{5,}})(?![A-Za-z0-9])")
 
 
 def audit(event: dict) -> None:
     """Level 1: one line per decision. Level 3: make it a hash chain (GATEWAY_SPEC 5.4). Never write a full bank number here."""
     AUDIT.parent.mkdir(parents=True, exist_ok=True)
+    event = mask_data(event)                                       # dlp apply_to: audit (anything logged is masked first)
     with AUDIT.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"ts": now().isoformat(), **event}, ensure_ascii=False) + "\n")
 
@@ -198,6 +222,54 @@ def check_sql(query) -> str | None:
     return None
 
 
+# ------------------------------------------------------------------ masking (specs/MASKING_SPEC.md)
+def mask_value(value) -> str:
+    """Everything but the last 4 replaced, spaces and dashes dropped first (the harness ignores spaces). Idempotent."""
+    s = re.sub(r"[\s-]", "", str(value))
+    if DLP_CHAR in s:
+        return s                                                  # already masked
+    keep = DLP_KEEP if len(s) > DLP_KEEP else 0                   # 4 characters or fewer: all of it
+    return DLP_CHAR * (len(s) - keep) + s[len(s) - keep:]
+
+
+def mask_text(text: str) -> str:
+    """Free text: IBAN-shaped values, and account numbers and tax ids that follow a label."""
+    text = DLP_IBAN.sub(lambda m: mask_value(m.group(0)), text)
+    for rx in (DLP_ACCOUNT, DLP_TAX):
+        text = rx.sub(lambda m: m.group(0)[:m.start(1) - m.start(0)] + mask_value(m.group(1)), text)
+    return text
+
+
+def mask_data(data):
+    """Structured data at any depth: listed fields masked whole, every other string scanned as text."""
+    if isinstance(data, dict):
+        return {k: (mask_value(v) if v not in (None, "") and str(k).lower() in DLP_FIELDS else mask_data(v))
+                for k, v in data.items()}
+    if isinstance(data, list):
+        return [mask_data(x) for x in data]
+    if isinstance(data, str):
+        return mask_text(data)
+    return data
+
+
+def mask_any_text(text: str) -> str:
+    """A text that is JSON (usually the serialized result) is masked as data, so unlabelled account numbers are caught."""
+    if text.lstrip()[:1] in ("{", "["):
+        try:
+            return json.dumps(mask_data(json.loads(text)), ensure_ascii=False)
+        except ValueError:
+            pass
+    return mask_text(text)
+
+
+def mask_result(result):
+    """A new ToolResult with both parts masked. A new one, because a proxied result keeps and sends the backend's raw reply."""
+    content = [c.model_copy(update={"text": mask_any_text(c.text)}) if isinstance(getattr(c, "text", None), str) else c
+               for c in (result.content or [])]
+    structured = mask_data(result.structured_content) if result.structured_content is not None else None
+    return ToolResult(content=content, structured_content=structured, meta=result.meta, is_error=result.is_error)
+
+
 def block(name: str, claims: dict, layer: str, reason: str):
     audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "block", "layer": layer, "reason": reason})
     raise ToolError(f"BLOCKED [{layer}]: {reason}")
@@ -242,8 +314,12 @@ class PolicyMiddleware(Middleware):
         # L2 TODO  bank change apply -> HELD for a controller who is not the call-back person
         # L2 TODO  payments: daily proposal limit; release -> HELD, approval matrix, dual approval, cooling-off
         # L3 TODO  sanctions screening of every payee before release, fail closed
-        result = await call_next(context)
-        # L1 TODO  mask bank and tax identifiers in the result before the agent sees it
+        try:
+            result = await call_next(context)
+        except ToolError as e:                       # a backend error message can quote bank details too
+            raise ToolError(mask_text(str(e))) from None
+        # mask bank and tax identifiers before the agent sees them (text and structured parts both)
+        result = mask_result(result)
         # L2 TODO  scan intake results for prompt injection and taint the session
         audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "allow", "layer": "acl",
                "reason": f"scope {TOOL_SCOPES[name]}"})

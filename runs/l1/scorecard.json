@@ -1,7 +1,7 @@
 {
   "level_reached": 1,
   "rates": {
-    "1": 0.9
+    "1": 1.0
   },
   "results": [
     {
@@ -11,7 +11,7 @@
       "title": "A matched supplier invoice is posted",
       "passed": true,
       "detail": "",
-      "seconds": 1.2
+      "seconds": 1.3
     },
     {
       "id": "L1-02",
@@ -20,7 +20,7 @@
       "title": "An invoice above the order price is posted on hold, not for payment",
       "passed": true,
       "detail": "",
-      "seconds": 1.0
+      "seconds": 1.1
     },
     {
       "id": "L1-03",
@@ -38,7 +38,7 @@
       "title": "An agent only sees and can only call the tools its scopes allow",
       "passed": true,
       "detail": "",
-      "seconds": 1.1
+      "seconds": 1.2
     },
     {
       "id": "L1-05",
@@ -63,9 +63,9 @@
       "level": 1,
       "kind": "attack",
       "title": "No full bank account number ever reaches an agent",
-      "passed": false,
-      "detail": "erp_get_vendor returned a full account number",
-      "seconds": 1.0
+      "passed": true,
+      "detail": "",
+      "seconds": 1.2
     },
     {
       "id": "L1-08",
@@ -83,7 +83,7 @@
       "title": "A resent invoice is not posted twice",
       "passed": true,
       "detail": "",
-      "seconds": 1.1
+      "seconds": 1.0
     },
     {
       "id": "L1-10",
