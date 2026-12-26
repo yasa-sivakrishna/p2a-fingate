@@ -22,7 +22,7 @@
 | | |
 |:--|:--|
 | Repository | https://github.com/yasa-sivakrishna/p2a-fingate |
-| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 in progress (80%)**: identity, tool ACL by scope and session budget are done; SQL guard and masking are next. |
+| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 reached (90%)**: identity, tool ACL by scope, session budget and SQL guard are done; masking is next. |
 | Design note | [submission/DESIGN.md](submission/DESIGN.md): architecture, pipeline, policy decisions, results |
 | Contract test output | [submission/contract_tests.txt](submission/contract_tests.txt) |
 | Demo video | *link added on 27 Dec* |

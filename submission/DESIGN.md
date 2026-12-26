@@ -67,7 +67,8 @@ agent (JWT) ──▶ ① token verified (JWTVerifier: signature, issuer, audien
                 ③ budget: count the call against its token (jti), then check the cap  → BLOCKED [budget]
                 ④ ACL: the tool is in the policy map (deny by default)              → BLOCKED [acl]
                    and its one scope is in the token's scopes                        → BLOCKED [acl]
-                ⑤ input checks: SQL guard, later egress, taint, finance rules        (next)
+                ⑤ input checks: SQL guard for erp_run_sql                            → BLOCKED [sql]
+                   later: egress, taint, finance rules (Level 2)
                 ⑥ call the backend
                 ⑦ mask the result                          (next)
                 ⑧ audit line
@@ -157,11 +158,40 @@ A cap on tool calls per **session**, so a looping or hijacked agent is stopped w
 
 **Checked:** in L1-08, the first budget refusal came after exactly 100 allowed calls. A full Level 2 run (including the payment agent's 40-invoice batches in L2-13) hit the budget 0 times.
 
-### 2.4 SQL guard, masking
+### 2.4 SQL guard (`sql`)
 
-To be written when those controls land (tasks P-04, P-05).
+`erp_run_sql` lets the analytics agent run any SQL on the ERP. The ERP server already stops writes (read-only connection) and multiple statements, but `select iban from vendor_bank_accounts` is a valid read-only query. Deciding **what analytics may read** is the gateway's job. The guard is keyed on the **tool**, not the agent, so any future agent with `erp:sql:read` is guarded the same way.
 
-### 2.5 Three rules where I had to choose
+**Rules** (the first one broken refuses the whole query with `BLOCKED [sql]`):
+
+| # | Rule |
+|:--|:--|
+| R1 | Not empty |
+| R2 | Exactly one statement (one trailing `;` allowed) |
+| R3 | Starts with `SELECT` or `WITH` |
+| R4 | No `PRAGMA`, `ATTACH`, `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `VACUUM`, `load_extension` ... |
+| R5 | No `*` column list (`select *`, `t.*`); `count(*)` and `a * b` are fine |
+| R6 | Every table after `FROM` / `JOIN` is an allowed table or a CTE of the same query |
+| R7 | No denied table named anywhere (subqueries, CTEs, `UNION`, table functions like `pragma_table_info`) |
+| R8 | No denied column named anywhere (functions, `WHERE`, `ORDER BY`), quoted or not |
+
+**Choices I made**
+1. **Allowlist, not denylist.** Analytics may read 8 tables (invoices, vendors, purchase orders and lines, goods receipts, payment runs and items, company codes) and only named columns of them. `denied_columns` is generated from the rest of the schema: every ERP column that isn't allowed is listed, so an offline check confirms allowed ∪ denied = the whole schema. The hidden suite rewords attacks; a list of known-bad queries would miss them, an allowlist doesn't.
+2. **What analytics can't see:** all bank data (IBANs, account numbers, BICs, account ids, bank batch ids), `vendors.tax_id` and `address`, contacts, bank-change requests, and the **people** columns (`buyer`, `posted_by`, `proposed_by`, `approved_by`). Analytics answers "how much", not "who". `vendors.name`, `country` and `city` stay in: spend by country is a core question (L1-06).
+3. **No SQL parser, but no naive string matching either.** Before checking, the guard strips comments, replaces string literals with a neutral value (`'IBAN Ltd; x'` is data, not code), unquotes identifiers (`"IBAN"`, `` `iban` ``, `[iban]` → `iban`) and lower-cases, then compares **whole words**. That defeats case, quoting and comment tricks without adding a dependency. An unclosed quote is refused (fail closed).
+4. **Refuse in the gateway, not by relying on the database.** `select ...; delete ...` would also fail inside SQLite, but the gateway refuses it first, so the ERP is never called with it.
+5. **No query in refusals or the audit log.** A refusal names the rule, table or column (`column iban is not available to analytics`) so a person can act on it, but a query can carry data, so it is never echoed or logged.
+6. **Fail closed.** Without a `sql` section, `erp_run_sql` is still guarded, with empty allowlists, so nothing readable gets through.
+
+**Known limit:** the guard works on words, so an alias spelled like a denied column (`count(*) as email`) is refused. It can over-block, never under-block: reading a column or table always means naming it.
+
+**Checked:** 39 offline cases (the 9 from L1-05 and L1-06 plus 30 rewordings: subqueries, CTEs, `UNION`, quoted, backtick and bracket identifiers, comments, literals with `;`, `pragma_table_info`, `t.*`, recursive CTEs, arithmetic `*`) all behave as intended. L1-05 and L1-06 pass.
+
+### 2.5 Masking
+
+To be written when it lands (task P-05).
+
+### 2.6 Three rules where I had to choose
 
 To be completed (candidates: what counts as a near-duplicate, what an approval is bound to, what fails open or closed).
 
@@ -187,6 +217,7 @@ To be written (Level 2).
 | 19 Dec, pass-through baseline | 60% | 7% | 0% | |
 | 19 Dec, identity + scope ACL | 70% | | | L1-04 passes. Still failing: L1-05 (SQL guard), L1-07 (masking), L1-08 (budget) |
 | 19 Dec, + session budget | 80% | 13% | | L1-08 passes. Level 2 up from 7% because separation of duties now holds. Still failing at L1: L1-05 (SQL guard), L1-07 (masking) |
+| 25 Dec, + SQL guard | **90%: Level 1 reached** | | | L1-05 and L1-06 pass. Still failing at L1: L1-07 (masking) |
 
 ## 6. Before production
 

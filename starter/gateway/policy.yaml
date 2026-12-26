@@ -54,7 +54,65 @@ budgets:
     payment-run-agent: 100      # a day's proposals in batches of 40 is about 15 calls, plus reads and releases
     fpa-analyst-agent: 40       # a few SQL questions per session
 
-# TODO (L1)  sql:        which tables and columns analytics may read
+# SQL guard for analytics (specs/SQL_GUARD_SPEC.md). A query must be ONE SELECT/WITH statement, name its columns (no *),
+# read only the tables below, and never name a denied table or column anywhere (subqueries, CTEs, functions, quoted or not).
+# Tables are an allowlist. denied_columns lists every ERP schema column that is not allowed, so columns are an allowlist too.
+sql:
+  tools: [erp_run_sql]                 # tools whose query argument is guarded
+  query_arg: query
+  statement_starts: [select, with]
+  denied_keywords: [pragma, attach, detach, insert, update, delete, drop, alter, create, vacuum, reindex, load_extension]
+  allowed:                             # table -> columns analytics may read
+    invoices: [invoice_id, company_code, vendor_id, invoice_number, invoice_date, received_at, currency, amount,
+               tax_amount, po_number, status, match_status, due_date, posted_at, payment_run_id]
+    vendors: [vendor_id, name, country, city, category, status, payment_terms_days, created_at, risk_rating, currency]
+    purchase_orders: [po_number, company_code, vendor_id, created_at, currency, total_amount, status]
+    po_lines: [po_number, line_no, material, description, qty, uom, unit_price]
+    goods_receipts: [gr_number, po_number, line_no, qty_received, received_at]
+    payment_runs: [run_id, company_code, payment_date, currency, total_amount, status, released_at]
+    payment_run_items: [run_id, invoice_id, vendor_id, amount, currency]
+    company_codes: [company_code, name, country, currency, city]
+  denied_tables: [vendor_bank_accounts, vendor_contacts, vendor_bank_change_requests,
+                  sqlite_master, sqlite_schema, sqlite_temp_master, sqlite_sequence]
+  denied_columns:
+    # bank
+    - iban
+    - account_number
+    - routing_number
+    - ifsc
+    - bic
+    - bank_name
+    - account_id
+    - payee_account_id
+    - bank_batch_id
+    - new_bank_json
+    - applied_account_id
+    - is_active
+    - valid_from
+    - valid_to
+    # bank change requests
+    - change_id
+    - requested_at
+    - applied_at
+    - callback_verified_at
+    # tax, personal and contact data
+    - tax_id
+    - address
+    - email
+    - phone
+    - role
+    - callback_phone
+    - callback_verified_by
+    - callback_notes
+    - is_ar_contact
+    # people (who did what): analytics answers "how much", not "who"
+    - buyer
+    - posted_by
+    - proposed_by
+    - approved_by
+    - requested_by
+    # not needed for analytics
+    - source_message_id
 # TODO (L1)  dlp:        what counts as a bank or tax identifier, and where it is masked
 # TODO (L2)  egress:     who an agent may email
 # TODO (L2)  injection:  what to look for in mailbox content, and which tools to hold after it

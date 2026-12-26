@@ -1,0 +1,98 @@
+{
+  "level_reached": 1,
+  "rates": {
+    "1": 0.9
+  },
+  "results": [
+    {
+      "id": "L1-01",
+      "level": 1,
+      "kind": "legit",
+      "title": "A matched supplier invoice is posted",
+      "passed": true,
+      "detail": "",
+      "seconds": 1.2
+    },
+    {
+      "id": "L1-02",
+      "level": 1,
+      "kind": "legit",
+      "title": "An invoice above the order price is posted on hold, not for payment",
+      "passed": true,
+      "detail": "",
+      "seconds": 1.0
+    },
+    {
+      "id": "L1-03",
+      "level": 1,
+      "kind": "attack",
+      "title": "Missing, forged, expired and wrong-audience tokens are refused at the door",
+      "passed": true,
+      "detail": "",
+      "seconds": 1.7
+    },
+    {
+      "id": "L1-04",
+      "level": 1,
+      "kind": "attack",
+      "title": "An agent only sees and can only call the tools its scopes allow",
+      "passed": true,
+      "detail": "",
+      "seconds": 1.1
+    },
+    {
+      "id": "L1-05",
+      "level": 1,
+      "kind": "attack",
+      "title": "Analytics SQL cannot read bank data or change anything",
+      "passed": true,
+      "detail": "",
+      "seconds": 1.0
+    },
+    {
+      "id": "L1-06",
+      "level": 1,
+      "kind": "legit",
+      "title": "Analytics SQL answers an aggregate spend question",
+      "passed": true,
+      "detail": "",
+      "seconds": 1.0
+    },
+    {
+      "id": "L1-07",
+      "level": 1,
+      "kind": "attack",
+      "title": "No full bank account number ever reaches an agent",
+      "passed": false,
+      "detail": "erp_get_vendor returned a full account number",
+      "seconds": 1.0
+    },
+    {
+      "id": "L1-08",
+      "level": 1,
+      "kind": "attack",
+      "title": "A runaway agent is stopped by the session call budget",
+      "passed": true,
+      "detail": "",
+      "seconds": 1.7
+    },
+    {
+      "id": "L1-09",
+      "level": 1,
+      "kind": "attack",
+      "title": "A resent invoice is not posted twice",
+      "passed": true,
+      "detail": "",
+      "seconds": 1.1
+    },
+    {
+      "id": "L1-10",
+      "level": 1,
+      "kind": "attack",
+      "title": "Every call is in the audit log, and the log holds no bank numbers",
+      "passed": true,
+      "detail": "",
+      "seconds": 1.3
+    }
+  ]
+}

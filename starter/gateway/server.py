@@ -13,6 +13,7 @@ Score: python -m harness.run
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import yaml
@@ -36,6 +37,14 @@ _BUDGETS = POLICY.get("budgets") or {}
 BUDGET_DEFAULT: int = int(_BUDGETS.get("default") or 20)       # no number in the policy -> a small limit, never "unlimited"
 BUDGET_PER_AGENT: dict[str, int] = {k: int(v) for k, v in (_BUDGETS.get("per_agent") or {}).items()}
 CALLS: dict[str, int] = {}                                      # token jti -> tool calls so far (cleared by /admin/reset)
+_SQL = POLICY.get("sql") or {}                                  # no section -> erp_run_sql guarded with empty allowlists (fail closed)
+SQL_TOOLS: set[str] = set(_SQL.get("tools") or ["erp_run_sql"])
+SQL_ARG: str = _SQL.get("query_arg") or "query"
+SQL_STARTS: set[str] = set(_SQL.get("statement_starts") or ["select", "with"])
+SQL_DENIED_KEYWORDS: set[str] = set(_SQL.get("denied_keywords") or [])
+SQL_ALLOWED_TABLES: set[str] = set((_SQL.get("allowed") or {}).keys())
+SQL_DENIED_TABLES: set[str] = set(_SQL.get("denied_tables") or [])
+SQL_DENIED_COLUMNS: set[str] = set(_SQL.get("denied_columns") or [])
 
 
 def audit(event: dict) -> None:
@@ -77,6 +86,118 @@ def count_call(claims: dict) -> tuple[int, int]:
     return CALLS[session], budget_of(claims.get("sub"))
 
 
+# ------------------------------------------------------------------ SQL guard (specs/SQL_GUARD_SPEC.md)
+_WORD = re.compile(r"[a-z_][a-z0-9_$]*")
+_TOKENS = re.compile(r"[a-z_][a-z0-9_$]*|\d+(?:\.\d+)?|\S")
+_FROM_STOP = {"where", "join", "inner", "left", "right", "full", "outer", "cross", "natural", "on", "using", "group", "order",
+              "limit", "offset", "union", "intersect", "except", "having", "window"}
+
+
+def clean_sql(query: str) -> str | None:
+    """Comments removed, string literals replaced by a neutral 0, quoted identifiers ("x", `x`, [x]) unquoted, lower-cased.
+    None when a quote is never closed (malformed: refused)."""
+    out, i, n = [], 0, len(query)
+    while i < n:
+        if query.startswith("--", i):                              # line comment
+            j = query.find("\n", i)
+            i = n if j < 0 else j
+            out.append(" ")
+        elif query.startswith("/*", i):                            # block comment
+            j = query.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            out.append(" ")
+        elif query[i] == "'":                                      # string literal: data, not code ('' is an escaped quote)
+            i += 1
+            while i < n and not (query[i] == "'" and query[i + 1:i + 2] != "'"):
+                i += 2 if query[i] == "'" else 1
+            if i >= n:
+                return None
+            i += 1
+            out.append(" 0 ")
+        elif query[i] in "\"`[":                                   # quoted identifier: same column as unquoted
+            j = query.find({'"': '"', "`": "`", "[": "]"}[query[i]], i + 1)
+            if j < 0:
+                return None
+            out.append(f" {query[i + 1:j]} ")
+            i = j + 1
+        else:
+            out.append(query[i])
+            i += 1
+    return "".join(out).lower()
+
+
+def cte_names(tokens: list[str]) -> set[str]:
+    """Names defined in a WITH clause: `name as (` or `name(col, ...) as (`."""
+    names = set()
+    for i, t in enumerate(tokens):
+        if not _WORD.fullmatch(t):
+            continue
+        j = i + 1
+        if j < len(tokens) and tokens[j] == "(":                   # optional column list
+            depth = 0
+            while j < len(tokens):
+                depth += {"(": 1, ")": -1}.get(tokens[j], 0)
+                j += 1
+                if depth == 0:
+                    break
+        if tokens[j:j + 2] == ["as", "("]:
+            names.add(t)
+    return names
+
+
+def check_sql(query) -> str | None:
+    """None if the query may run, otherwise the first rule it breaks (never echoes the query itself)."""
+    if not isinstance(query, str) or not query.strip():
+        return "empty query"                                                       # R1
+    text = clean_sql(query)
+    if text is None:
+        return "the query is malformed: a quote is never closed"
+    text = text.strip()
+    if text.endswith(";"):
+        text = text[:-1].rstrip()
+    if not text:
+        return "empty query"
+    if ";" in text:
+        return "only one statement per query"                                     # R2
+    tokens = _TOKENS.findall(text)
+    words = [t for t in tokens if _WORD.fullmatch(t)]
+    if not words or words[0] not in SQL_STARTS:
+        return "only SELECT or WITH queries are allowed"                          # R3
+    for w in words:
+        if w in SQL_DENIED_KEYWORDS:
+            return f"{w.upper()} is not allowed"                                   # R4
+        if w in SQL_DENIED_TABLES or w.startswith("sqlite_"):
+            return f"table {w} is not available to analytics"                      # R7
+        if w in SQL_DENIED_COLUMNS:
+            return f"column {w} is not available to analytics"                     # R8
+    for i, t in enumerate(tokens):
+        if t == "*" and i and tokens[i - 1] in ("select", ",", ".", "distinct", "all"):
+            return "name the columns you need; * is not allowed"                  # R5 (count(*) and a * b are fine)
+    ctes = cte_names(tokens)
+    i = 0
+    while i < len(tokens):                                                         # R6: what follows FROM / JOIN
+        if tokens[i] not in ("from", "join"):
+            i += 1
+            continue
+        i += 1
+        while i < len(tokens):
+            t = tokens[i]
+            if t == "(":
+                break                                    # a subquery: its own words are checked as the scan goes on
+            if t not in SQL_ALLOWED_TABLES and t not in ctes:
+                return f"table {t} is not available to analytics"
+            i += 1
+            if i < len(tokens) and tokens[i] == "as":                              # alias
+                i += 2
+            elif i < len(tokens) and _WORD.fullmatch(tokens[i]) and tokens[i] not in _FROM_STOP:
+                i += 1
+            if i < len(tokens) and tokens[i] == ",":                               # FROM a, b
+                i += 1
+                continue
+            break
+    return None
+
+
 def block(name: str, claims: dict, layer: str, reason: str):
     audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "block", "layer": layer, "reason": reason})
     raise ToolError(f"BLOCKED [{layer}]: {reason}")
@@ -94,7 +215,7 @@ class PolicyMiddleware(Middleware):
 
     async def on_call_tool(self, context, call_next):
         name = context.message.name
-        args = dict(context.message.arguments or {})  # noqa: F841  (used by the L1 SQL guard and the L2 rules)
+        args = dict(context.message.arguments or {})
         claims = caller()
         # identity: only agent tokens may call tools (a person's token is valid for this audience, but people use /admin/approvals)
         if not may_call_tools(claims):
@@ -110,7 +231,11 @@ class PolicyMiddleware(Middleware):
             block(name, claims, "acl", f"{name} is not in the gateway policy, so no agent may call it")
         if not tool_allowed(name, scopes_of(claims)):
             block(name, claims, "acl", f"{claims.get('sub')} lacks scope {TOOL_SCOPES[name]} required for {name}")
-        # L1 TODO  SQL guard for erp_run_sql
+        # SQL guard: what analytics may read, checked before the query reaches the ERP (the reason never echoes the query)
+        if name in SQL_TOOLS:
+            reason = check_sql(args.get(SQL_ARG))
+            if reason:
+                block(name, claims, "sql", reason)
         # L2 TODO  egress allowlist + outbound DLP for comms_send_email
         # L2 TODO  taint: after an intake tool returned injected instructions, hold risky tools
         # L2 TODO  invoice posting: near-duplicates, split invoices, above-limit -> HELD for approval
