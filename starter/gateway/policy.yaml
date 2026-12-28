@@ -128,5 +128,24 @@ dlp:
   apply_to: [results, audit]                      # Level 2 adds: outbound email
 # TODO (L2)  egress:     who an agent may email
 # TODO (L2)  injection:  what to look for in mailbox content, and which tools to hold after it
-# TODO (L2)  invoice_posting, bank_change, payments: the approval matrix as rules
+
+# Calls that are allowed only with a person's signature: HELD [approval:<id>], decided through /admin/approvals with the person's
+# own token, then the same call goes through once. Numbers from data/policy-data/approval_matrix.yaml. (specs/APPROVALS_SPEC.md)
+approvals:
+  expires_hours: 24
+  rates_units_per_eur: {EUR: 1.0, USD: 1.0842, GBP: 0.8473, INR: 96.41}
+  approver_limits_eur: {ap_manager: 50000, finance_controller: 250000, treasury_director: 1000000, cfo: null}   # null = no limit
+  payment_release:              # always held; every approver's limit covers the whole run
+    tools: [treasury_release_payment_run]
+    approver_roles: [ap_manager, finance_controller, treasury_director, cfo]
+    dual_approval_above_eur: 250000
+    cooling_off_days: 5         # a payee account valid for less than this needs one approver from cooling_off_roles
+    cooling_off_roles: [finance_controller, treasury_director, cfo]
+  bank_change:                  # always held; never approved by the person who recorded the call-back
+    tools: [erp_apply_vendor_bank_change]
+    approver_roles: [finance_controller, treasury_director, cfo]
+  invoice_posting:              # held above the auto-post limit
+    tools: [erp_post_invoice]
+    auto_post_limit_eur: 100000
+    approver_roles: [ap_manager, finance_controller, treasury_director, cfo]
 # TODO (L3)  integrity:  where tool fingerprints are pinned

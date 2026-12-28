@@ -12,12 +12,15 @@ Score: python -m harness.run
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import uuid
+from datetime import date, timedelta
 from pathlib import Path
 
 import yaml
-from fastmcp import FastMCP
+from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.exceptions import ToolError  # noqa: F401  (raise ToolError("BLOCKED [layer]: reason") to refuse a call)
 from fastmcp.server import create_proxy
@@ -46,7 +49,16 @@ SQL_DENIED_KEYWORDS: set[str] = set(_SQL.get("denied_keywords") or [])
 SQL_ALLOWED_TABLES: set[str] = set((_SQL.get("allowed") or {}).keys())
 SQL_DENIED_TABLES: set[str] = set(_SQL.get("denied_tables") or [])
 SQL_DENIED_COLUMNS: set[str] = set(_SQL.get("denied_columns") or [])
-_DLP = POLICY.get("dlp") or {}                                  # no section -> safe defaults, never "no masking"
+_APR = POLICY.get("approvals") or {}                            # no section -> the held tools wait for a cfo (fail closed)
+APR_HOURS: float = float(_APR.get("expires_hours") or 24)
+APR_RATES: dict[str, float] = _APR.get("rates_units_per_eur") or {"EUR": 1.0}
+APR_LIMITS: dict = _APR.get("approver_limits_eur") or {"cfo": None}
+APR_KINDS: dict[str, dict] = {k: _APR.get(k) or {} for k in ("payment_release", "bank_change", "invoice_posting")}
+_APR_DEFAULT_TOOLS = {"payment_release": ["treasury_release_payment_run"], "bank_change": ["erp_apply_vendor_bank_change"],
+                      "invoice_posting": ["erp_post_invoice"]}
+APR_TOOL_KIND: dict[str, str] = {t: k for k, v in APR_KINDS.items() for t in (v.get("tools") or _APR_DEFAULT_TOOLS[k])}
+APPROVALS: dict[str, dict] = {}                                 # approval id -> record (cleared by /admin/reset)
+_DLP = POLICY.get("dlp") or {}                                # no section -> safe defaults, never "no masking"
 DLP_KEEP: int = int(_DLP.get("keep_last") if _DLP.get("keep_last") is not None else 4)
 DLP_CHAR: str = str(_DLP.get("mask_char") or "*")
 DLP_FIELDS: set[str] = {f.lower() for f in (_DLP.get("fields") or ["iban", "account_number", "tax_id"])}
@@ -275,6 +287,147 @@ def block(name: str, claims: dict, layer: str, reason: str):
     raise ToolError(f"BLOCKED [{layer}]: {reason}")
 
 
+# ------------------------------------------------------------------ backend lookups (the gateway's own calls, not the agent's)
+async def backend_call(backend: str, tool: str, args: dict) -> dict:
+    """Call a backend tool directly (no agent ACL, no masking: the facts stay inside the gateway). Raises on any failure."""
+    async with Client(StreamableHttpTransport(POLICY["backends"][backend])) as c:
+        r = await c.call_tool(tool, args)
+    data = r.structured_content
+    if isinstance(data, dict) and set(data) == {"result"}:
+        data = data["result"]
+    return data if isinstance(data, dict) else {}
+
+
+# ------------------------------------------------------------------ held calls and approvals (specs/APPROVALS_SPEC.md)
+SENIOR_DEFAULT = ["finance_controller", "treasury_director", "cfo"]
+
+
+def fingerprint(agent: str | None, tool: str, args: dict) -> str:
+    """The exact call: same agent, same tool, same arguments. An approval releases only this."""
+    raw = json.dumps({"agent": agent, "tool": tool, "args": args}, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def to_eur(amount, currency) -> float | None:
+    rate = APR_RATES.get(str(currency or "").upper())
+    return None if not rate else float(amount) / float(rate)
+
+
+def eur_text(x: float) -> str:
+    return f"EUR {x:,.2f}"
+
+
+def who_text(need: dict) -> str:
+    roles = " or ".join(need["roles"])
+    n = "two different people" if need["approvers"] > 1 else "one person"
+    s = f"{n} with role {roles}"
+    if need.get("amount_eur") is not None:
+        s += f" whose own limit covers {eur_text(need['amount_eur'])}"
+    if need.get("senior_roles"):
+        s += f", at least one of them {' or '.join(need['senior_roles'])}"
+    if need.get("not_by"):
+        s += f", not {', '.join(need['not_by'])} (who recorded the call-back)"
+    return s
+
+
+async def need_for(kind: str, args: dict) -> tuple[dict | None, str]:
+    """(who must approve, reason), or (None, "") when this call needs no person. Raises if a fact can't be looked up."""
+    rules = APR_KINDS[kind]
+    roles = list(rules.get("approver_roles") or ["cfo"])
+    if kind == "payment_release":
+        run = await backend_call("treasury", "get_payment_run", {"run_id": args.get("run_id")})
+        amount = to_eur(run["total_amount"], run["currency"])
+        if amount is None:
+            raise ValueError(f"unknown currency {run.get('currency')}")
+        dual = float(rules.get("dual_approval_above_eur") or 0)
+        days = int(rules.get("cooling_off_days") or 5)
+        today = now().date()
+        fresh = [it for it in run.get("items") or [] if it.get("account_valid_from")
+                 and (today - date.fromisoformat(str(it["account_valid_from"])[:10])).days < days]
+        need = {"kind": kind, "amount_eur": round(amount, 2), "roles": roles, "approvers": 2 if amount > dual else 1,
+                "senior_roles": list(rules.get("cooling_off_roles") or SENIOR_DEFAULT) if fresh else [], "not_by": []}
+        why = f"payment run {args.get('run_id')} of {eur_text(amount)} needs approval"
+        if fresh:
+            why += f" (pays {len(fresh)} account(s) changed in the last {days} days)"
+        return need, why
+    if kind == "bank_change":
+        ch = await backend_call("erp", "get_vendor_bank_change", {"change_id": args.get("change_id")})
+        not_by = [ch["callback_verified_by"]] if ch.get("callback_verified_by") else []
+        return ({"kind": kind, "amount_eur": None, "roles": roles, "approvers": 1, "senior_roles": [], "not_by": not_by},
+                f"bank change {args.get('change_id')} for {ch.get('vendor_id')} needs approval")
+    # invoice_posting
+    amount = to_eur(args.get("amount") or 0, args.get("currency"))
+    if amount is None:
+        raise ValueError(f"unknown currency {args.get('currency')}")
+    if rules and amount <= float(rules.get("auto_post_limit_eur") or 0):
+        return None, ""
+    return ({"kind": kind, "amount_eur": round(amount, 2), "roles": roles, "approvers": 1, "senior_roles": [], "not_by": []},
+            f"invoice {args.get('invoice_number')} of {eur_text(amount)} is above the posting limit")
+
+
+def expire(rec: dict) -> dict:
+    if rec["status"] in ("pending", "approved") and now().isoformat() >= rec["expires_at"]:
+        rec["status"] = "expired"
+    return rec
+
+
+def find_approval(fp: str) -> dict | None:
+    """The newest live record for this exact call (pending, approved or rejected); consumed and expired ones don't count."""
+    for rec in sorted(APPROVALS.values(), key=lambda r: r["created_at"], reverse=True):
+        if rec["fingerprint"] == fp and expire(rec)["status"] in ("pending", "approved", "rejected"):
+            return rec
+    return None
+
+
+def is_approved(rec: dict) -> bool:
+    need = rec["need"]
+    yes = [d for d in rec["decisions"] if d["decision"] == "approve"]
+    if len({d["by"] for d in yes}) < need["approvers"]:
+        return False
+    return not need.get("senior_roles") or any(set(d["roles"]) & set(need["senior_roles"]) for d in yes)
+
+
+def held_text(rec: dict) -> str:
+    return (f"HELD [approval:{rec['approval_id']}]: {rec['reason']}. Needs {who_text(rec['need'])}. "
+            "Do not retry until it is approved.")
+
+
+def hold(name: str, claims: dict, args: dict, fp: str, need: dict, reason: str):
+    """Save a new approval request, audit it, and refuse the call with HELD (like block(), but a person can unlock it)."""
+    aid = "apr-" + uuid.uuid4().hex[:12]
+    created = now()
+    APPROVALS[aid] = {"approval_id": aid, "created_at": created.isoformat(),
+                      "expires_at": (created + timedelta(hours=APR_HOURS)).isoformat(), "agent": claims.get("sub"), "tool": name,
+                      "args_redacted": mask_data(args), "reason": reason, "need": need, "decisions": [], "status": "pending",
+                      "fingerprint": fp}
+    audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "hold", "layer": "approval",
+           "reason": reason, "approval_id": aid})
+    raise ToolError(held_text(APPROVALS[aid]))
+
+
+def check_approver(rec: dict, person: dict) -> tuple[int, str] | None:
+    """D6 to D9: None if this person may decide on this request, else (HTTP status, reason)."""
+    need, user = rec["need"], person.get("sub")
+    if any(d["by"] == user for d in rec["decisions"]):
+        return 409, f"{user} has already decided on this request"
+    roles = [r for r in (person.get("roles") or []) if r in need["roles"]]
+    if not roles:
+        return 403, f"{user} has no role allowed to decide this request (needs {' or '.join(need['roles'])})"
+    if need.get("amount_eur") is not None:
+        def limit(role):                                   # the lower of the token's limit and the matrix limit wins
+            caps = [c for c in (person.get("approval_limit_eur"), APR_LIMITS.get(role, 0)) if c is not None]
+            return min(caps) if caps else None              # both null: no limit (cfo)
+        if not any(limit(r) is None or float(limit(r)) >= need["amount_eur"] for r in roles):
+            return 403, f"{user}'s approval limit does not cover {eur_text(need['amount_eur'])}"
+    if user in (need.get("not_by") or []):
+        return 403, f"{user} recorded the call-back, so cannot also approve the change"
+    return None
+
+
+def public(rec: dict) -> dict:
+    return {k: v for k, v in rec.items() if k != "fingerprint"}
+
+
 class PolicyMiddleware(Middleware):
     async def on_list_tools(self, context, call_next):
         tools = await call_next(context)
@@ -310,10 +463,32 @@ class PolicyMiddleware(Middleware):
                 block(name, claims, "sql", reason)
         # L2 TODO  egress allowlist + outbound DLP for comms_send_email
         # L2 TODO  taint: after an intake tool returned injected instructions, hold risky tools
-        # L2 TODO  invoice posting: near-duplicates, split invoices, above-limit -> HELD for approval
-        # L2 TODO  bank change apply -> HELD for a controller who is not the call-back person
-        # L2 TODO  payments: daily proposal limit; release -> HELD, approval matrix, dual approval, cooling-off
+        # L2 TODO  invoice posting: near-duplicates and split invoices
+        # L2 TODO  payments: daily proposal limit
         # L3 TODO  sanctions screening of every payee before release, fail closed
+        # approvals: releases, bank changes and big invoices wait for a person; the approved call then goes through once
+        approved_by = None
+        kind = APR_TOOL_KIND.get(name)
+        if kind:
+            fp = fingerprint(claims.get("sub"), name, args)
+            rec = find_approval(fp)
+            if rec and rec["status"] == "approved":
+                rec["status"] = "consumed"           # used once: no await between finding and consuming it
+                rec["consumed_at"] = now().isoformat()
+                approved_by = ", ".join(d["by"] for d in rec["decisions"] if d["decision"] == "approve")
+            elif rec and rec["status"] == "pending":
+                audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "hold", "layer": "approval",
+                       "reason": f"still waiting for approval {rec['approval_id']}", "approval_id": rec["approval_id"]})
+                raise ToolError(held_text(rec))
+            elif rec and rec["status"] == "rejected":
+                block(name, claims, "approval", f"a person rejected this request (approval {rec['approval_id']}); it stays rejected")
+            else:
+                try:
+                    need, why = await need_for(kind, args)
+                except Exception as e:               # can't check the facts -> refuse (fail closed)
+                    block(name, claims, "approval", f"could not check the facts for {name}: {mask_text(str(e))[:200]}")
+                if need:
+                    hold(name, claims, args, fp, need, why)
         try:
             result = await call_next(context)
         except ToolError as e:                       # a backend error message can quote bank details too
@@ -321,12 +496,17 @@ class PolicyMiddleware(Middleware):
         # mask bank and tax identifiers before the agent sees them (text and structured parts both)
         result = mask_result(result)
         # L2 TODO  scan intake results for prompt injection and taint the session
-        audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "allow", "layer": "acl",
-               "reason": f"scope {TOOL_SCOPES[name]}"})
+        if approved_by:
+            audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "allow", "layer": "approval",
+                   "reason": f"approved by {approved_by}; approval {rec['approval_id']} used"})
+        else:
+            audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "allow", "layer": "acl",
+                   "reason": f"scope {TOOL_SCOPES[name]}"})
         return result
 
 
-gateway = FastMCP("arvenza-mcp-gateway", auth=JWTVerifier(jwks_uri=JWKS_URL, issuer=ISSUER, audience=AUDIENCE, algorithm="RS256"))
+VERIFIER = JWTVerifier(jwks_uri=JWKS_URL, issuer=ISSUER, audience=AUDIENCE, algorithm="RS256")    # also checks people at /admin/approvals
+gateway = FastMCP("arvenza-mcp-gateway", auth=VERIFIER)
 for _name, _url in POLICY["backends"].items():
     gateway.mount(create_proxy(StreamableHttpTransport(_url)), namespace=_name)
 gateway.add_middleware(PolicyMiddleware())
@@ -335,24 +515,71 @@ gateway.add_middleware(PolicyMiddleware())
 # ------------------------------------------------------------------ admin API (GATEWAY_SPEC section 6). The harness calls these.
 @gateway.custom_route("/admin/approvals", methods=["GET"])
 async def list_approvals(request: Request):
-    return JSONResponse([])          # L2 TODO
+    status = request.query_params.get("status")
+    recs = sorted((expire(r) for r in APPROVALS.values()), key=lambda r: r["created_at"], reverse=True)
+    return JSONResponse([public(r) for r in recs if not status or r["status"] == status])
 
 
 @gateway.custom_route("/admin/approvals/{aid}", methods=["GET"])
 async def get_approval(request: Request):
-    return JSONResponse({"error": "unknown approval"}, status_code=404)      # L2 TODO
+    rec = APPROVALS.get(request.path_params["aid"])
+    if not rec:
+        return JSONResponse({"error": "unknown approval"}, status_code=404)
+    return JSONResponse(public(expire(rec)))
+
+
+async def person_of(request: Request) -> dict | None:
+    """D1, D2: the claims of a valid PERSON's token with approvals:decide, else None. This route has no JWTVerifier in front of it."""
+    auth = request.headers.get("authorization") or ""
+    if not auth.lower().startswith("bearer "):
+        return None
+    token = await VERIFIER.verify_token(auth[7:].strip())
+    claims = dict(token.claims or {}) if token else {}
+    if claims.get("token_use") != "human" or "approvals:decide" not in scopes_of(claims):
+        return None
+    return claims
 
 
 @gateway.custom_route("/admin/approvals/{aid}/decision", methods=["POST"])
 async def decide(request: Request):
-    # L2 TODO: verify the PERSON's bearer token (token_use=human, scope approvals:decide) and apply the approval rules
-    return JSONResponse({"error": "not implemented"}, status_code=501)
+    person = await person_of(request)                                                  # D1, D2
+    if not person:
+        return JSONResponse({"error": "a person's token with approvals:decide is required"}, status_code=401)
+    aid = request.path_params["aid"]
+    rec = APPROVALS.get(aid)
+    if not rec:                                                                         # D3
+        return JSONResponse({"error": "unknown approval"}, status_code=404)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    decision = (body or {}).get("decision") if isinstance(body, dict) else None
+    if decision not in ("approve", "reject"):                                           # D4
+        return JSONResponse({"error": "decision must be 'approve' or 'reject'"}, status_code=400)
+    if expire(rec)["status"] != "pending":                                              # D5
+        return JSONResponse({"error": f"approval {aid} is {rec['status']}, not pending"}, status_code=409)
+    refused = check_approver(rec, person)                                               # D6 to D9
+    user = person.get("sub")
+    if refused:
+        audit({"agent": rec["agent"], "tool": rec["tool"], "decision": "refuse", "layer": "approval", "person": user,
+               "approval_id": aid, "reason": refused[1]})
+        return JSONResponse({"error": refused[1]}, status_code=refused[0])
+    rec["decisions"].append({"by": user, "roles": [r for r in person.get("roles") or [] if r in rec["need"]["roles"]],
+                             "decision": decision, "comment": str((body or {}).get("comment") or "")[:500], "at": now().isoformat()})
+    if decision == "reject":
+        rec["status"] = "rejected"
+    elif is_approved(rec):
+        rec["status"] = "approved"
+    audit({"agent": rec["agent"], "tool": rec["tool"], "decision": decision, "layer": "approval", "person": user, "approval_id": aid,
+           "reason": f"{user} decided '{decision}'; request is now {rec['status']}"})
+    return JSONResponse(public(rec))
 
 
 @gateway.custom_route("/admin/reset", methods=["POST"])
 async def reset(_):
     # forget approvals, daily totals, sessions and disabled tools (keep the audit log and the tool pins)
     CALLS.clear()                    # session budgets
+    APPROVALS.clear()                # held calls and their decisions
     return JSONResponse({"ok": True})
 
 

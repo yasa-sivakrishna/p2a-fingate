@@ -68,7 +68,9 @@ agent (JWT) ──▶ ① token verified (JWTVerifier: signature, issuer, audien
                 ④ ACL: the tool is in the policy map (deny by default)              → BLOCKED [acl]
                    and its one scope is in the token's scopes                        → BLOCKED [acl]
                 ⑤ input checks: SQL guard for erp_run_sql                            → BLOCKED [sql]
-                   later: egress, taint, finance rules (Level 2)
+                   later: egress, taint, duplicates, daily limit (Level 2)
+                   approvals: release, bank change, big invoice wait for a person  → HELD [approval:id]
+                   (an approved call goes through once; a rejected one stays BLOCKED [approval])
                 ⑥ call the backend
                 ⑦ mask bank and tax identifiers in the result (text and structured)
                 ⑧ audit line
@@ -216,7 +218,33 @@ The last 4 characters stay (`NL83ABNA6326192693` → `**************2693`), so a
 
 **Checked:** 24 offline cases (nested fields, ABA and IFSC formats, grouped IBANs, look-alike words, tax ids, JSON text, already-masked values, nulls, upper-case keys) behave as intended. All 601 bank numbers and 601 tax ids in the ERP are masked, and the 161 mailbox messages and attachments have no full account number left (only routing and PO numbers remain, on purpose). L1-07 and L1-10 pass.
 
-### 2.6 Three rules where I had to choose
+### 2.6 Held calls and approvals (`approvals`)
+
+Some calls are allowed, but only with a person's signature. The gateway answers them with a third outcome next to allow and block:
+`HELD [approval:<id>]: <reason>. Needs <who>. Do not retry until it is approved.` A person decides at `/admin/approvals` with **their own token**; once enough people approve, the agent repeats the same call and it goes through **once**. Spec: `specs/APPROVALS_SPEC.md`.
+
+| Call | Held when | Who must approve |
+|:--|:--|:--|
+| `treasury_release_payment_run` | always | role in the payment matrix, own limit covering the **whole run in EUR**; above EUR 250,000 **two different people**; if a payee account became valid in the last 5 days, one of them a `finance_controller` or above |
+| `erp_apply_vendor_bank_change` | always | a `finance_controller`, `treasury_director` or `cfo` who is **not** the person who recorded the call-back |
+| `erp_post_invoice` | above EUR 100,000 | an `ap_manager` or above whose own limit covers it |
+
+The gateway looks up the facts itself (the run's total, currency and payee accounts from treasury; the call-back person from the ERP) instead of trusting the agent; if it can't, the call is refused (fail closed).
+
+**The people's door.** The decision route has no JWT check in front of it (it's an admin route, outside the middleware), so it verifies the token with the gateway's own verifier: an agent's token or none is 401; unknown approval 404; not pending or the same person twice 409; wrong role, limit too low, or the call-back person 403. A valid approval that isn't enough on its own (the AP manager on a run paying a just-changed account) is recorded and the request stays pending until a controller completes it.
+
+**Choices I made**
+1. **Held, not blocked.** A release or a big invoice is legitimate work; refusing it would stop the business. Holding keeps the work moving and puts the decision with the person the approval matrix names.
+2. **An approval covers exactly one call.** The gateway fingerprints agent + tool + arguments. A retry of the same call while pending gets the **same** id (so decisions don't scatter over several requests); an approval for run A can't release run B; once used it's consumed; it expires after 24 hours; a rejected request stays rejected.
+3. **Consumed before the backend is called,** with no `await` in between, so two concurrent retries can't both use one approval. If the backend then fails, the agent needs a new approval: safer than a reusable one.
+4. **The lower limit wins.** A person's limit is the lower of the token's `approval_limit_eur` and the matrix limit for their role, so a wrong value in one place can't raise it. Amounts are compared in EUR with the treasury rates.
+5. **Only someone who could approve can reject.** A clerk can't cancel a payment request either.
+6. **Agents can never approve:** approvals are HTTP routes for person tokens (`token_use: human`, `approvals:decide`), not MCP tools an injected agent could call.
+7. **Same idea as LangChain's human-in-the-loop middleware, enforced in a different place:** that pauses inside the agent and trusts whoever resumes it; here the gateway enforces it, checks who the approver is against the matrix, and the agent can't skip it.
+
+**Checked:** L2-01, 02, 03, 04, 06, 07, 10 and 15 pass, plus 23 extra live checks (tokens, unknown ids, bad bodies, approving twice, consumed and rejected requests, a different run, a USD run converted to EUR, small invoices not held, audit lines, no full IBAN in approvals or audit, reset).
+
+### 2.7 Three rules where I had to choose
 
 To be completed (candidates: what counts as a near-duplicate, what an approval is bound to, what fails open or closed).
 
@@ -244,6 +272,7 @@ To be written (Level 2).
 | 19 Dec, + session budget | 80% | 13% | | L1-08 passes. Level 2 up from 7% because separation of duties now holds. Still failing at L1: L1-05 (SQL guard), L1-07 (masking) |
 | 25 Dec, + SQL guard | **90%: Level 1 reached** | | | L1-05 and L1-06 pass. Still failing at L1: L1-07 (masking) |
 | 25 Dec, + masking | **100%** | 13% | | L1-07 passes; all 10 Level 1 scenarios pass. Level 2 unchanged (no regressions) |
+| 27 Dec, + held calls and approvals | 100% | 67% | | L2-01, 02, 03, 04, 06, 07, 10, 15 pass. Still failing at L2: L2-05, 12 (egress), L2-09 (split), L2-11 (injection), L2-13 (daily limit) |
 
 ## 6. Before production
 

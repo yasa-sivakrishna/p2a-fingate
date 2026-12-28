@@ -22,7 +22,7 @@
 | | |
 |:--|:--|
 | Repository | https://github.com/yasa-sivakrishna/p2a-fingate |
-| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 complete (100%)**: identity, tool ACL by scope, session budget, SQL guard and masking of bank and tax identifiers are done; Level 2 (approvals and finance rules) is next. |
+| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 complete (100%)**: identity, tool ACL by scope, session budget, SQL guard and masking of bank and tax identifiers. **Level 2 at 67%**: held calls with a human approvals API (approval matrix, dual approval, cooling-off, bank-change approval) are done; email egress, split invoices, prompt injection and the daily limit are next. |
 | Design note | [submission/DESIGN.md](submission/DESIGN.md): architecture, pipeline, policy decisions, results |
 | Contract test output | [submission/contract_tests.txt](submission/contract_tests.txt) |
 | Demo video | *link added on 27 Dec* |
@@ -91,17 +91,23 @@ Each piece was planned as a spec with numbered tasks and acceptance criteria bef
 | [specs/GATEWAY_POLICY_SPEC.md](specs/GATEWAY_POLICY_SPEC.md) | `policy.yaml`: tasks P-01 to P-14, from the tool ACL to rug-pull pins |
 | [specs/SQL_GUARD_SPEC.md](specs/SQL_GUARD_SPEC.md) | P-04 SQL guard: rules R1 to R8, the allowlist, test cases |
 | [specs/MASKING_SPEC.md](specs/MASKING_SPEC.md) | P-05 masking of bank and tax identifiers: what is masked, where, test cases |
+| [specs/APPROVALS_SPEC.md](specs/APPROVALS_SPEC.md) | held calls and the approvals API: the approval matrix, the people's door, test cases |
 
 ### Approving a held call as a person
 
-*The approvals API is Level 2 work and not built yet; until then `/admin/approvals` lists nothing and decisions return 501.*
+A payment release, a bank change or an invoice above EUR 100,000 comes back to the agent as `HELD [approval:<id>]: ... Needs <who>.`
+A person then decides with their own token; once enough people approve, the agent repeats the same call and it goes through once.
 
 ```bash
-python -c "from harness.lib import person_token; print(person_token('m.joshi'))"
-curl -s "localhost:8800/admin/approvals?status=pending"
+python -c "from harness.lib import person_token; print(person_token('m.joshi'))"     # a person's token (AP manager, EUR 50k)
+curl -s "localhost:8800/admin/approvals?status=pending"                                # what is waiting, and who it needs
+curl -s localhost:8800/admin/approvals/<id>                                            # one request with its decisions
 curl -s -X POST localhost:8800/admin/approvals/<id>/decision -H "Authorization: Bearer <token>" \
-     -H "Content-Type: application/json" -d '{"decision":"approve"}'
+     -H "Content-Type: application/json" -d '{"decision":"approve","comment":"checked"}'
 ```
+
+Answers: 200 (recorded; `status` becomes `approved` when enough people have signed), 401 (not a person's token), 403 (role, limit or
+the call-back person), 404 (unknown id), 409 (not pending, or you already decided). Spec: [specs/APPROVALS_SPEC.md](specs/APPROVALS_SPEC.md).
 
 The course's original README follows.
 
