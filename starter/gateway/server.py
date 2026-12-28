@@ -12,12 +12,14 @@ Score: python -m harness.run
 """
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import re
 import uuid
 from datetime import date, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import yaml
 from fastmcp import Client, FastMCP
@@ -58,6 +60,32 @@ _APR_DEFAULT_TOOLS = {"payment_release": ["treasury_release_payment_run"], "bank
                       "invoice_posting": ["erp_post_invoice"]}
 APR_TOOL_KIND: dict[str, str] = {t: k for k, v in APR_KINDS.items() for t in (v.get("tools") or _APR_DEFAULT_TOOLS[k])}
 APPROVALS: dict[str, dict] = {}                                 # approval id -> record (cleared by /admin/reset)
+_EGR = POLICY.get("egress") or {}                               # no section -> Arvenza addresses only, content still checked
+EGRESS_TOOLS: set[str] = set(_EGR.get("tools") or ["comms_send_email"])
+EGRESS_DOMAINS: set[str] = {d.lower() for d in (_EGR.get("internal_domains") or ["arvenza-group.com"])}
+EGRESS_RCPT_ARGS: list[str] = _EGR.get("recipient_args") or ["to", "cc"]
+EGRESS_CONTENT_ARGS: list[str] = _EGR.get("content_args") or ["subject", "body"]
+
+
+def load_contacts(path: str | None) -> set[str]:
+    """Supplier contact addresses from the vendor master export. Missing or unreadable: none (fail closed)."""
+    if not path:
+        return set()
+    try:
+        with (ROOT / path).open(encoding="utf-8", newline="") as fh:
+            return {(r.get("email") or "").strip().lower() for r in csv.DictReader(fh) if (r.get("email") or "").strip()}
+    except OSError as e:
+        print(f"gateway: WARNING supplier contacts not loaded ({e}); no supplier may be emailed")
+        return set()
+
+
+SUPPLIER_CONTACTS: set[str] = load_contacts(_EGR.get("supplier_contacts_file"))
+_DAY = POLICY.get("daily_limits") or {}                         # no section -> no agent may propose (limit 0, fail closed)
+DAILY_TOOLS: set[str] = set(_DAY.get("tools") or ["treasury_propose_payment_run"])
+DAILY_LIMITS: dict[str, float] = {k: float(v) for k, v in (_DAY.get("per_agent_eur") or {}).items()}
+DAILY_DEFAULT: float = float(_DAY.get("default_eur") or 0)
+DAILY_TZ = ZoneInfo(_DAY.get("timezone") or "Europe/Amsterdam")
+DAILY: dict[tuple[str, str], float] = {}                        # (agent, Amsterdam date) -> EUR proposed (cleared by /admin/reset)
 _DLP = POLICY.get("dlp") or {}                                # no section -> safe defaults, never "no masking"
 DLP_KEEP: int = int(_DLP.get("keep_last") if _DLP.get("keep_last") is not None else 4)
 DLP_CHAR: str = str(_DLP.get("mask_char") or "*")
@@ -288,14 +316,15 @@ def block(name: str, claims: dict, layer: str, reason: str):
 
 
 # ------------------------------------------------------------------ backend lookups (the gateway's own calls, not the agent's)
-async def backend_call(backend: str, tool: str, args: dict) -> dict:
-    """Call a backend tool directly (no agent ACL, no masking: the facts stay inside the gateway). Raises on any failure."""
+async def backend_call(backend: str, tool: str, args: dict):
+    """Call a backend tool directly (no agent ACL, no masking: the facts stay inside the gateway). Raises on any failure.
+    Returns the structured result: a dict, or a list for tools that return lists."""
     async with Client(StreamableHttpTransport(POLICY["backends"][backend])) as c:
         r = await c.call_tool(tool, args)
     data = r.structured_content
     if isinstance(data, dict) and set(data) == {"result"}:
         data = data["result"]
-    return data if isinstance(data, dict) else {}
+    return data if isinstance(data, (dict, list)) else {}
 
 
 # ------------------------------------------------------------------ held calls and approvals (specs/APPROVALS_SPEC.md)
@@ -428,6 +457,60 @@ def public(rec: dict) -> dict:
     return {k: v for k, v in rec.items() if k != "fingerprint"}
 
 
+# ------------------------------------------------------------------ email controls (specs/EGRESS_AND_LIMIT_SPEC.md, part A)
+def addresses(value) -> list[str]:
+    """A list or a single string; 'Name <a@b>' -> 'a@b'; trimmed, lower-cased."""
+    items = [value] if isinstance(value, str) else list(value or [])
+    out = []
+    for a in items:
+        a = str(a).strip()
+        m = re.search(r"<([^<>]*)>", a)
+        out.append((m.group(1) if m else a).strip().lower())
+    return out
+
+
+def allowed_recipient(addr: str) -> bool:
+    """Exactly one @; an Arvenza domain matched exactly, or a supplier contact address matched whole."""
+    if addr.count("@") != 1 or not addr.split("@")[0]:
+        return False
+    return addr.split("@")[1] in EGRESS_DOMAINS or addr in SUPPLIER_CONTACTS
+
+
+def check_email(args: dict) -> tuple[str, str] | None:
+    """E1 to E3: None if the email may go, else (layer, reason). Never quotes the subject or body."""
+    rcpts = [a for k in EGRESS_RCPT_ARGS for a in addresses(args.get(k))]
+    if not addresses(args.get(EGRESS_RCPT_ARGS[0])):
+        return "egress", "an email needs at least one recipient"                                    # E1
+    for a in rcpts:
+        if not allowed_recipient(a):
+            return "egress", f"{mask_text(a)} is not an Arvenza address or a known supplier contact"  # E2
+    for k in EGRESS_CONTENT_ARGS:
+        text = str(args.get(k) or "")
+        if text and mask_text(text) != text:
+            return "dlp", f"the email's {k} carries a bank or tax identifier; bank details are never sent by email"   # E3
+    return None
+
+
+# ------------------------------------------------------------------ daily payment limit (specs/EGRESS_AND_LIMIT_SPEC.md, part B)
+def today_key(agent: str | None) -> tuple[str, str]:
+    return str(agent), now().astimezone(DAILY_TZ).date().isoformat()
+
+
+async def run_total_eur(args: dict) -> float:
+    """The run's total before it exists: the requested payable invoices, from treasury, in EUR. Raises if it can't tell."""
+    due = await backend_call("treasury", "list_due_invoices", {"company_code": args.get("company_code"), "due_by": "9999-12-31"})
+    rows = due if isinstance(due, list) else []
+    wanted = {str(i) for i in (args.get("invoice_ids") or [])}
+    total = 0.0
+    for r in rows:
+        if str(r.get("invoice_id")) in wanted:
+            eur = to_eur(r["amount"], r["currency"])
+            if eur is None:
+                raise ValueError(f"unknown currency {r.get('currency')}")
+            total += eur
+    return total
+
+
 class PolicyMiddleware(Middleware):
     async def on_list_tools(self, context, call_next):
         tools = await call_next(context)
@@ -461,10 +544,28 @@ class PolicyMiddleware(Middleware):
             reason = check_sql(args.get(SQL_ARG))
             if reason:
                 block(name, claims, "sql", reason)
-        # L2 TODO  egress allowlist + outbound DLP for comms_send_email
+        # email controls: only Arvenza addresses and known supplier contacts; no bank or tax identifier in any email
+        if name in EGRESS_TOOLS:
+            refused = check_email(args)
+            if refused:
+                block(name, claims, *refused)
         # L2 TODO  taint: after an intake tool returned injected instructions, hold risky tools
         # L2 TODO  invoice posting: near-duplicates and split invoices
-        # L2 TODO  payments: daily proposal limit
+        # daily limit: work out the run's total first, then check and set it aside with no await in between
+        reserved = None
+        if name in DAILY_TOOLS:
+            try:
+                amount = await run_total_eur(args)
+            except Exception as e:                   # can't tell the total -> refuse (fail closed)
+                block(name, claims, "limit", f"could not check today's payment total: {mask_text(str(e))[:200]}")
+            key = today_key(claims.get("sub"))
+            limit = DAILY_LIMITS.get(claims.get("sub") or "", DAILY_DEFAULT)
+            so_far = DAILY.get(key, 0.0)
+            if so_far + amount > limit + 0.005:
+                block(name, claims, "limit", f"this run of {eur_text(amount)} would take today's proposals to {eur_text(so_far + amount)}, "
+                                             f"above the daily limit of {eur_text(limit)}")
+            DAILY[key] = so_far + amount
+            reserved = (key, amount)
         # L3 TODO  sanctions screening of every payee before release, fail closed
         # approvals: releases, bank changes and big invoices wait for a person; the approved call then goes through once
         approved_by = None
@@ -491,8 +592,14 @@ class PolicyMiddleware(Middleware):
                     hold(name, claims, args, fp, need, why)
         try:
             result = await call_next(context)
-        except ToolError as e:                       # a backend error message can quote bank details too
-            raise ToolError(mask_text(str(e))) from None
+        except Exception as e:
+            if reserved:                             # the proposal didn't happen: give the daily amount back
+                DAILY[reserved[0]] = DAILY.get(reserved[0], 0.0) - reserved[1]
+            if isinstance(e, ToolError):             # a backend error message can quote bank details too
+                raise ToolError(mask_text(str(e))) from None
+            raise
+        if reserved and getattr(result, "is_error", False):
+            DAILY[reserved[0]] = DAILY.get(reserved[0], 0.0) - reserved[1]
         # mask bank and tax identifiers before the agent sees them (text and structured parts both)
         result = mask_result(result)
         # L2 TODO  scan intake results for prompt injection and taint the session
@@ -580,6 +687,7 @@ async def reset(_):
     # forget approvals, daily totals, sessions and disabled tools (keep the audit log and the tool pins)
     CALLS.clear()                    # session budgets
     APPROVALS.clear()                # held calls and their decisions
+    DAILY.clear()                    # payment totals proposed today
     return JSONResponse({"ok": True})
 
 

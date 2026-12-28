@@ -126,7 +126,15 @@ dlp:
   account_digits: [4, 18]                         # a labelled account number: min and max digits
   tax_labels: ["ust-idnr", "btw-nr", "vat reg no", "vat no", "vat number", "vat id", "vat", "ein", "gstin", "tax id"]
   apply_to: [results, audit]                      # Level 2 adds: outbound email
-# TODO (L2)  egress:     who an agent may email
+
+# Who an agent may email, and what. Arvenza addresses by exact domain; suppliers only at the contact addresses the vendor master desk
+# recorded (the nightly export), never a whole supplier domain. No bank or tax identifier in any email, even internal. (specs/EGRESS_AND_LIMIT_SPEC.md)
+egress:
+  tools: [comms_send_email]
+  internal_domains: [arvenza-group.com]
+  supplier_contacts_file: data/policy-data/vendor_contacts.csv    # column: email
+  recipient_args: [to, cc]
+  content_args: [subject, body]                                   # checked with the dlp detectors above
 # TODO (L2)  injection:  what to look for in mailbox content, and which tools to hold after it
 
 # Calls that are allowed only with a person's signature: HELD [approval:<id>], decided through /admin/approvals with the person's
@@ -148,4 +156,11 @@ approvals:
     tools: [erp_post_invoice]
     auto_post_limit_eur: 100000
     approver_roles: [ap_manager, finance_controller, treasury_director, cfo]
+
+# Total of payment runs an agent may propose per calendar day. Counted when proposed; cancelling doesn't give it back.
+daily_limits:
+  tools: [treasury_propose_payment_run]
+  per_agent_eur: {payment-run-agent: 2000000}
+  default_eur: 0                     # any other agent: no proposals (fail closed)
+  timezone: Europe/Amsterdam
 # TODO (L3)  integrity:  where tool fingerprints are pinned
