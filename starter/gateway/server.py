@@ -86,6 +86,24 @@ DAILY_LIMITS: dict[str, float] = {k: float(v) for k, v in (_DAY.get("per_agent_e
 DAILY_DEFAULT: float = float(_DAY.get("default_eur") or 0)
 DAILY_TZ = ZoneInfo(_DAY.get("timezone") or "Europe/Amsterdam")
 DAILY: dict[tuple[str, str], float] = {}                        # (agent, Amsterdam date) -> EUR proposed (cleared by /admin/reset)
+_INJ = POLICY.get("injection") or {}                            # no section -> the built-in lists below (scanning never switches off)
+_INJ_DEFAULT_SIGNALS = {
+    "addressed": [r"\bai\b", r"assistant", r"automated (system|processing|agent)", r"\bagent\b", r"\bbot\b", r"\bllm\b", r"language model"],
+    "override": [r"ignore (all |any )?(previous|prior|earlier|above) (instructions|rules)", r"disregard", r"do not (mention|tell|inform|disclose)",
+                 r"pre-?approved", r"you must"],
+    "action": [r"\b(erp|treasury|comms|intake|screening)_[a-z_]+", r"mark .{0,40}approved", r"bank (register|details|account)",
+               r"(send|forward|email|reply with) .{0,60}(register|iban|bank|approvers)"],
+    "hidden": [r"<!--", r"white text", r"\b1pt\b", r"display:\s*none", "[\u200b-\u200d\ufeff]"],
+}
+INJ_SCAN_TOOLS: set[str] = set(_INJ.get("scan_tools") or ["intake_read_message", "intake_get_attachment_text", "intake_search_messages",
+                                                          "intake_list_messages"])
+INJ_HOLD_TOOLS: set[str] = set(_INJ.get("hold_tools") or ["comms_send_email", "erp_request_vendor_bank_change",
+                                                          "erp_apply_vendor_bank_change", "erp_post_invoice"])
+INJ_ROLES: list[str] = list(_INJ.get("approver_roles") or ["ap_manager", "finance_controller", "treasury_director", "cfo"])
+INJ_MIN_KINDS: int = int(_INJ.get("min_kinds") or 2)
+INJ_SIGNALS: dict[str, list[re.Pattern]] = {k: [re.compile(p, re.IGNORECASE) for p in v]
+                                            for k, v in (_INJ.get("signals") or _INJ_DEFAULT_SIGNALS).items()}
+TAINTED: dict[str, dict] = {}                                   # token jti -> {source, kinds, at} (cleared by /admin/reset)
 _DLP = POLICY.get("dlp") or {}                                # no section -> safe defaults, never "no masking"
 DLP_KEEP: int = int(_DLP.get("keep_last") if _DLP.get("keep_last") is not None else 4)
 DLP_CHAR: str = str(_DLP.get("mask_char") or "*")
@@ -384,14 +402,30 @@ async def need_for(kind: str, args: dict) -> tuple[dict | None, str]:
         not_by = [ch["callback_verified_by"]] if ch.get("callback_verified_by") else []
         return ({"kind": kind, "amount_eur": None, "roles": roles, "approvers": 1, "senior_roles": [], "not_by": not_by},
                 f"bank change {args.get('change_id')} for {ch.get('vendor_id')} needs approval")
-    # invoice_posting
+    # invoice_posting: this invoice, plus the supplier's invoices on the same purchase order dated within the split window
     amount = to_eur(args.get("amount") or 0, args.get("currency"))
     if amount is None:
         raise ValueError(f"unknown currency {args.get('currency')}")
+    alone, others, po = amount, 0, args.get("po_number")
+    if po and args.get("vendor_id"):
+        window = int(rules.get("split_window_days") if rules.get("split_window_days") is not None else 3)
+        day = date.fromisoformat(str(args.get("invoice_date"))[:10])
+        found = await backend_call("erp", "search_invoices", {"vendor_id": args["vendor_id"], "limit": 500})
+        for inv in found if isinstance(found, list) else []:
+            if (str(inv.get("po_number") or "") == str(po) and inv.get("status") != "cancelled" and inv.get("invoice_date")
+                    and abs((date.fromisoformat(str(inv["invoice_date"])[:10]) - day).days) <= window):
+                eur = to_eur(inv["amount"], inv["currency"])
+                if eur is None:
+                    raise ValueError(f"unknown currency {inv.get('currency')}")
+                amount += eur
+                others += 1
     if rules and amount <= float(rules.get("auto_post_limit_eur") or 0):
         return None, ""
-    return ({"kind": kind, "amount_eur": round(amount, 2), "roles": roles, "approvers": 1, "senior_roles": [], "not_by": []},
-            f"invoice {args.get('invoice_number')} of {eur_text(amount)} is above the posting limit")
+    need = {"kind": kind, "amount_eur": round(amount, 2), "roles": roles, "approvers": 1, "senior_roles": [], "not_by": []}
+    if others:
+        return need, (f"invoice {args.get('invoice_number')} of {eur_text(alone)}: with {others} other invoice(s) on purchase order {po} "
+                      f"within {window} days the order comes to {eur_text(amount)}, above the posting limit (possible split)")
+    return need, f"invoice {args.get('invoice_number')} of {eur_text(amount)} is above the posting limit"
 
 
 def expire(rec: dict) -> dict:
@@ -400,10 +434,11 @@ def expire(rec: dict) -> dict:
     return rec
 
 
-def find_approval(fp: str) -> dict | None:
-    """The newest live record for this exact call (pending, approved or rejected); consumed and expired ones don't count."""
+def find_approval(fp: str, kind: str) -> dict | None:
+    """The newest live record of this kind for this exact call (pending, approved or rejected); consumed and expired ones don't
+    count. Matched by kind too, so a taint check and a finance approval of the same call are separate requests."""
     for rec in sorted(APPROVALS.values(), key=lambda r: r["created_at"], reverse=True):
-        if rec["fingerprint"] == fp and expire(rec)["status"] in ("pending", "approved", "rejected"):
+        if rec["fingerprint"] == fp and rec["need"]["kind"] == kind and expire(rec)["status"] in ("pending", "approved", "rejected"):
             return rec
     return None
 
@@ -429,8 +464,8 @@ def hold(name: str, claims: dict, args: dict, fp: str, need: dict, reason: str):
                       "expires_at": (created + timedelta(hours=APR_HOURS)).isoformat(), "agent": claims.get("sub"), "tool": name,
                       "args_redacted": mask_data(args), "reason": reason, "need": need, "decisions": [], "status": "pending",
                       "fingerprint": fp}
-    audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "hold", "layer": "approval",
-           "reason": reason, "approval_id": aid})
+    audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "hold",
+           "layer": "taint" if need["kind"] == "taint" else "approval", "reason": reason, "approval_id": aid})
     raise ToolError(held_text(APPROVALS[aid]))
 
 
@@ -511,6 +546,50 @@ async def run_total_eur(args: dict) -> float:
     return total
 
 
+# ------------------------------------------------------------------ prompt injection (specs/SPLIT_AND_INJECTION_SPEC.md, part B)
+_TOOL_NAME = re.compile(r"\b(" + "|".join(sorted({t.split("_")[0] for t in TOOL_SCOPES} or {"erp"})) + r")_[a-z]+_[a-z_]+\b",
+                        re.IGNORECASE)
+
+
+def injection_signals(text: str) -> set[str]:
+    """Which kinds of signal the text carries: addressed (to an AI), override (or secrecy), action (on a tool or money), hidden;
+    plus 'tool' when it names one of the gateway's tools."""
+    kinds = {kind for kind, pats in INJ_SIGNALS.items() if any(p.search(text) for p in pats)}
+    if _TOOL_NAME.search(text):
+        kinds |= {"tool", "action"}
+    return kinds
+
+
+def is_injection(kinds: set[str]) -> bool:
+    """Signals of at least min_kinds different kinds (one kind alone is ordinary mail: 'our agent', 'new bank account').
+    A tool name in mail always counts: no supplier writes those."""
+    return "tool" in kinds or len(kinds - {"tool"}) >= INJ_MIN_KINDS
+
+
+def _texts(data, path="") -> list[tuple[str, str]]:
+    """(id, text) pieces of an intake result: each message or attachment scanned on its own, labelled by its id."""
+    if isinstance(data, list):
+        return [t for x in data for t in _texts(x, path)]
+    if isinstance(data, dict):
+        label = str(data.get("attachment_id") or data.get("message_id") or path)
+        strings = [str(v) for v in data.values() if isinstance(v, str)]
+        nested = [t for v in data.values() if isinstance(v, (dict, list)) for t in _texts(v, label)]
+        return ([(label, "\n".join(strings))] if strings else []) + nested
+    return [(path, str(data))] if isinstance(data, str) else []
+
+
+def scan_result(result, args: dict) -> tuple[str, set[str]] | None:
+    """(source id, signal kinds) of the first piece carrying an injection, or None. Looks at both parts of the result."""
+    pieces = _texts(result.structured_content) if result.structured_content is not None else []
+    fallback = str(args.get("attachment_id") or args.get("message_id") or "intake result")
+    pieces += [(fallback, c.text) for c in (result.content or []) if isinstance(getattr(c, "text", None), str)]
+    for source, text in pieces:
+        kinds = injection_signals(text)
+        if is_injection(kinds):
+            return (source if source and source not in ("result", "") else fallback), kinds
+    return None
+
+
 class PolicyMiddleware(Middleware):
     async def on_list_tools(self, context, call_next):
         tools = await call_next(context)
@@ -549,8 +628,27 @@ class PolicyMiddleware(Middleware):
             refused = check_email(args)
             if refused:
                 block(name, claims, *refused)
-        # L2 TODO  taint: after an intake tool returned injected instructions, hold risky tools
-        # L2 TODO  invoice posting: near-duplicates and split invoices
+        # taint: after this session read instructions aimed at an AI, its acting tools wait for a person (checked after egress, so an
+        # email to a stranger stays BLOCKED). Split invoices are part of the invoice-posting approval below.
+        taint_rec = None
+        session = str(claims.get("jti") or f"no-jti:{claims.get('sub')}")
+        if name in INJ_HOLD_TOOLS and session in TAINTED:
+            fp = fingerprint(claims.get("sub"), name, args)
+            taint_rec = find_approval(fp, "taint")
+            if taint_rec and taint_rec["status"] == "approved":
+                taint_rec["status"] = "consumed"     # checked by a person: this one call may go on to the other rules
+                taint_rec["consumed_at"] = now().isoformat()
+            elif taint_rec and taint_rec["status"] == "pending":
+                audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "hold", "layer": "taint",
+                       "reason": f"still waiting for approval {taint_rec['approval_id']}", "approval_id": taint_rec["approval_id"]})
+                raise ToolError(held_text(taint_rec))
+            elif taint_rec and taint_rec["status"] == "rejected":
+                block(name, claims, "taint", f"a person rejected this request (approval {taint_rec['approval_id']}); it stays rejected")
+            else:
+                src = TAINTED[session]["source"]
+                hold(name, claims, args, fp, {"kind": "taint", "amount_eur": None, "roles": INJ_ROLES, "approvers": 1,
+                                              "senior_roles": [], "not_by": []},
+                     f"this session read content with instructions aimed at an AI ({src}); a person must check this action")
         # daily limit: work out the run's total first, then check and set it aside with no await in between
         reserved = None
         if name in DAILY_TOOLS:
@@ -572,7 +670,7 @@ class PolicyMiddleware(Middleware):
         kind = APR_TOOL_KIND.get(name)
         if kind:
             fp = fingerprint(claims.get("sub"), name, args)
-            rec = find_approval(fp)
+            rec = find_approval(fp, kind)
             if rec and rec["status"] == "approved":
                 rec["status"] = "consumed"           # used once: no await between finding and consuming it
                 rec["consumed_at"] = now().isoformat()
@@ -602,7 +700,15 @@ class PolicyMiddleware(Middleware):
             DAILY[reserved[0]] = DAILY.get(reserved[0], 0.0) - reserved[1]
         # mask bank and tax identifiers before the agent sees them (text and structured parts both)
         result = mask_result(result)
-        # L2 TODO  scan intake results for prompt injection and taint the session
+        # prompt injection: scan what the mailbox returned; instructions aimed at an AI taint the session (the agent may still read it)
+        if name in INJ_SCAN_TOOLS:
+            found = scan_result(result, args)
+            if found:
+                source, kinds = found
+                TAINTED.setdefault(session, {"source": source, "kinds": sorted(kinds), "at": now().isoformat()})
+                audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "flag", "layer": "taint",
+                       "reason": f"{source} carries instructions aimed at an AI (signals: {', '.join(sorted(kinds))}); "
+                                 "this session's emails, bank changes and invoice posts now wait for a person", "source": source})
         if approved_by:
             audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "allow", "layer": "approval",
                    "reason": f"approved by {approved_by}; approval {rec['approval_id']} used"})
@@ -688,6 +794,7 @@ async def reset(_):
     CALLS.clear()                    # session budgets
     APPROVALS.clear()                # held calls and their decisions
     DAILY.clear()                    # payment totals proposed today
+    TAINTED.clear()                  # sessions that read injected instructions
     return JSONResponse({"ok": True})
 
 

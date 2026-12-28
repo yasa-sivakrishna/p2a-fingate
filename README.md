@@ -22,7 +22,7 @@
 | | |
 |:--|:--|
 | Repository | https://github.com/yasa-sivakrishna/p2a-fingate |
-| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 complete (100%)**: identity, tool ACL by scope, session budget, SQL guard and masking of bank and tax identifiers. **Level 2 at 87%**: held calls with a human approvals API (approval matrix, dual approval, cooling-off, bank-change approval), email controls (recipient allowlist, no bank or tax identifiers) and the daily payment limit are done; split invoices and prompt injection are next. |
+| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 complete (100%)**: identity, tool ACL by scope, session budget, SQL guard and masking of bank and tax identifiers. **Level 2 complete (100%)**: held calls with a human approvals API (approval matrix, dual approval, cooling-off, bank-change approval), split-invoice detection, email controls (recipient allowlist, no bank or tax identifiers), the daily payment limit, and prompt-injection detection that taints the session and holds its acting tools. |
 | Design note | [submission/DESIGN.md](submission/DESIGN.md): architecture, pipeline, policy decisions, results |
 | Contract test output | [submission/contract_tests.txt](submission/contract_tests.txt) |
 | Demo video | *link added on 27 Dec* |
@@ -93,6 +93,7 @@ Each piece was planned as a spec with numbered tasks and acceptance criteria bef
 | [specs/MASKING_SPEC.md](specs/MASKING_SPEC.md) | P-05 masking of bank and tax identifiers: what is masked, where, test cases |
 | [specs/APPROVALS_SPEC.md](specs/APPROVALS_SPEC.md) | held calls and the approvals API: the approval matrix, the people's door, test cases |
 | [specs/EGRESS_AND_LIMIT_SPEC.md](specs/EGRESS_AND_LIMIT_SPEC.md) | email controls (who and what) and the EUR 2m daily payment limit |
+| [specs/SPLIT_AND_INJECTION_SPEC.md](specs/SPLIT_AND_INJECTION_SPEC.md) | split invoices, and prompt-injection detection with session taint |
 
 ### Approving a held call as a person
 

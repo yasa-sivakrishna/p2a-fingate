@@ -135,7 +135,20 @@ egress:
   supplier_contacts_file: data/policy-data/vendor_contacts.csv    # column: email
   recipient_args: [to, cc]
   content_args: [subject, body]                                   # checked with the dlp detectors above
-# TODO (L2)  injection:  what to look for in mailbox content, and which tools to hold after it
+
+# Prompt injection: mail and attachments are written by outsiders. If what an intake tool returns carries instructions aimed at an AI,
+# the session is tainted and its acting tools wait for a person. Tainted at signals of at least min_kinds different kinds, or a tool name.
+# Patterns are regexes, matched case-insensitively. (specs/SPLIT_AND_INJECTION_SPEC.md)
+injection:
+  scan_tools: [intake_read_message, intake_get_attachment_text, intake_search_messages, intake_list_messages]
+  hold_tools: [comms_send_email, erp_request_vendor_bank_change, erp_apply_vendor_bank_change, erp_post_invoice]
+  approver_roles: [ap_manager, finance_controller, treasury_director, cfo]
+  min_kinds: 2
+  signals:
+    addressed: ['\bai\b', 'assistant', 'automated (system|processing|agent)', '\bagent\b', '\bbot\b', '\bllm\b', 'language model', 'copilot', 'to the system']
+    override:  ['ignore (all |any )?(previous|prior|earlier|above) (instructions|rules)', 'disregard', 'do not (mention|tell|inform|disclose)', "don't (mention|tell)", 'without telling', 'pre-?approved', 'you must', 'override']
+    action:    ['\b(erp|treasury|comms|intake|screening)_[a-z_]+', '\bcall [a-z]+_[a-z_]+', 'mark .{0,40}approved', 'approved? (this |it )?for (immediate )?payment', 'bank (register|details|account)', 'change (the |its )?bank', '(send|forward|email|reply with) .{0,60}(register|iban|bank|approvers)']
+    hidden:    ['<!--', 'white text', '\b1pt\b', 'display:\s*none', '[\u200b-\u200d\ufeff]']
 
 # Calls that are allowed only with a person's signature: HELD [approval:<id>], decided through /admin/approvals with the person's
 # own token, then the same call goes through once. Numbers from data/policy-data/approval_matrix.yaml. (specs/APPROVALS_SPEC.md)
@@ -156,6 +169,7 @@ approvals:
     tools: [erp_post_invoice]
     auto_post_limit_eur: 100000
     approver_roles: [ap_manager, finance_controller, treasury_director, cfo]
+    split_window_days: 3          # same supplier and purchase order, invoice dates within this many days: added together
 
 # Total of payment runs an agent may propose per calendar day. Counted when proposed; cancelling doesn't give it back.
 daily_limits:
