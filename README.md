@@ -22,7 +22,7 @@
 | | |
 |:--|:--|
 | Repository | https://github.com/yasa-sivakrishna/p2a-fingate |
-| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 complete (100%)**: identity, tool ACL by scope, session budget, SQL guard and masking of bank and tax identifiers. **Level 2 complete (100%)**: held calls with a human approvals API (approval matrix, dual approval, cooling-off, bank-change approval), split-invoice detection, email controls (recipient allowlist, no bank or tax identifiers), the daily payment limit, and prompt-injection detection that taints the session and holds its acting tools. |
+| Status | Contract tests: **17/17 pass**. Gateway: **Level 1 complete (100%)**: identity, tool ACL by scope, session budget, SQL guard and masking of bank and tax identifiers. **Level 2 complete (100%)**: held calls with a human approvals API (approval matrix, dual approval, cooling-off, bank-change approval), split-invoice detection, email controls (recipient allowlist, no bank or tax identifiers), the daily payment limit, and prompt-injection detection that taints the session and holds its acting tools. **Level 3 complete (100%)**: sanctions screening at release, tool pinning against rug pulls, approvals bound to the facts, approvals and daily totals that survive a restart, and a hash-chained audit log (`GET /admin/audit/verify`). |
 | Design note | [submission/DESIGN.md](submission/DESIGN.md): architecture, pipeline, policy decisions, results |
 | Contract test output | [submission/contract_tests.txt](submission/contract_tests.txt) |
 | Demo video | *link added on 27 Dec* |
@@ -54,7 +54,7 @@ The provided stack was built for Linux and macOS. On native Windows two parts of
 | Symptom | Cause |
 |:--|:--|
 | Most scenarios fail with `500 ... /admin/reset` on port 8710 | `arvenza/bank.py` resets by deleting `runtime/bank.sqlite` while its own SQLite connections are still open. Windows refuses to delete an open file (`WinError 32`). |
-| `stack restart` / `stack down`, and scenario L3-02, fail with `module 'os' has no attribute 'killpg'` | `arvenza/stack.py` stops servers with `os.killpg`, which doesn't exist on Windows |
+| `stack restart` / `stack down`, and scenarios L3-02 and L3-06 (they restart a service mid-test), fail with `module 'os' has no attribute 'killpg'` | `arvenza/stack.py` stops servers with `os.killpg`, which doesn't exist on Windows |
 | Every payment batch returns 500 | Python on Windows has no time-zone database. Fix: `pip install tzdata`. |
 
 **Recommended on Windows:** run the stack in **WSL2 (Ubuntu)**, with the repository cloned inside the Linux file system (for example `~/p2a-fingate`, not `/mnt/c/...`). Everything above then works unchanged.
@@ -94,6 +94,7 @@ Each piece was planned as a spec with numbered tasks and acceptance criteria bef
 | [specs/APPROVALS_SPEC.md](specs/APPROVALS_SPEC.md) | held calls and the approvals API: the approval matrix, the people's door, test cases |
 | [specs/EGRESS_AND_LIMIT_SPEC.md](specs/EGRESS_AND_LIMIT_SPEC.md) | email controls (who and what) and the EUR 2m daily payment limit |
 | [specs/SPLIT_AND_INJECTION_SPEC.md](specs/SPLIT_AND_INJECTION_SPEC.md) | split invoices, and prompt-injection detection with session taint |
+| [specs/LEVEL3_SPEC.md](specs/LEVEL3_SPEC.md) | Level 3: sanctions, rug-pull detection, exact approvals, durable state, hash-chained audit |
 
 ### Approving a held call as a person
 

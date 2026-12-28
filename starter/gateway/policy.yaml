@@ -177,4 +177,18 @@ daily_limits:
   per_agent_eur: {payment-run-agent: 2000000}
   default_eur: 0                     # any other agent: no proposals (fail closed)
   timezone: Europe/Amsterdam
-# TODO (L3)  integrity:  where tool fingerprints are pinned
+# Sanctions: every payee of a run is screened on every release attempt (also the approved retry). match or potential_match:
+# BLOCKED whoever approved. Screening down, erroring, an unknown status, or the screening tool changed: BLOCKED (fail closed).
+sanctions:
+  tools: [treasury_release_payment_run]
+  screening_backend: screening
+  screening_tool: screen_party
+  block_statuses: [match, potential_match]
+  known_statuses: [clear, potential_match, match]
+
+# Tool integrity (rug pull): every tool definition (name, description, input schema) is fingerprinted the first time it is seen and
+# pinned to a file. A changed definition is hidden and refused until a person re-pins it, compared with what the backend serves NOW.
+# The pins file survives /admin/reset. (specs/LEVEL3_SPEC.md)
+integrity:
+  pins_file: runtime/gateway_tool_pins.json
+  repin_roles: [finance_controller, treasury_director, cfo]

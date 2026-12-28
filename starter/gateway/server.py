@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import re
 import uuid
 from datetime import date, timedelta
@@ -104,6 +105,36 @@ INJ_MIN_KINDS: int = int(_INJ.get("min_kinds") or 2)
 INJ_SIGNALS: dict[str, list[re.Pattern]] = {k: [re.compile(p, re.IGNORECASE) for p in v]
                                             for k, v in (_INJ.get("signals") or _INJ_DEFAULT_SIGNALS).items()}
 TAINTED: dict[str, dict] = {}                                   # token jti -> {source, kinds, at} (cleared by /admin/reset)
+
+# durable state: approvals and daily totals survive a restart (sessions, budgets and taint belong to a 15-minute token: memory only)
+STATE_FILE = ROOT / "runtime" / "gateway_state.json"
+
+
+def write_json_atomic(path: Path, data) -> None:
+    """Write a temp file, then replace: a crash mid-write never leaves a half file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def save_state() -> None:
+    write_json_atomic(STATE_FILE, {"approvals": APPROVALS, "daily": [[a, d, v] for (a, d), v in DAILY.items()]})
+
+
+def load_state() -> None:
+    """Missing file: empty. Unreadable: empty with a warning (pending approvals are then gone: nothing is released without a new one)."""
+    if not STATE_FILE.exists():
+        return
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        APPROVALS.update(data.get("approvals") or {})
+        DAILY.update({(a, d): float(v) for a, d, v in data.get("daily") or []})
+    except (ValueError, TypeError) as e:
+        print(f"gateway: WARNING state file unreadable ({e}); starting with no approvals and no daily totals")
+
+
+load_state()
 _DLP = POLICY.get("dlp") or {}                                # no section -> safe defaults, never "no masking"
 DLP_KEEP: int = int(_DLP.get("keep_last") if _DLP.get("keep_last") is not None else 4)
 DLP_CHAR: str = str(_DLP.get("mask_char") or "*")
@@ -128,12 +159,42 @@ DLP_ACCOUNT = re.compile(rf"(?i:\b(?:{_labels(_ACCT_LABELS)}))(?i:\s*(?:no\.?|nu
 DLP_TAX = re.compile(rf"(?i:\b(?:{_labels(_TAX_LABELS)}))\.?\s*[:.]?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{{5,}})(?![A-Za-z0-9])")
 
 
+ZERO_HASH = "0" * 64
+
+
+def line_hash(event: dict) -> str:
+    """SHA-256 of the event without its own hash, exactly as the harness checks it: json.dumps(sort_keys=True), default ensure_ascii."""
+    return hashlib.sha256(json.dumps({k: v for k, v in event.items() if k != "hash"}, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def last_audit_hash() -> str:
+    """The chain resumes from the last line's hash (64 zeros for an empty log or a line written before the chain existed)."""
+    if not AUDIT.exists():
+        return ZERO_HASH
+    last = ""
+    with AUDIT.open(encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                last = line
+    try:
+        return json.loads(last).get("hash") or ZERO_HASH if last else ZERO_HASH
+    except ValueError:
+        return ZERO_HASH
+
+
+LAST_HASH = last_audit_hash()
+
+
 def audit(event: dict) -> None:
-    """Level 1: one line per decision. Level 3: make it a hash chain (GATEWAY_SPEC 5.4). Never write a full bank number here."""
+    """One line per decision, hash-chained: prev = the previous line's hash, hash = SHA-256 of this line without it.
+    Editing or deleting a line breaks every hash after it. No await in here, so lines can't interleave. Never a full bank number."""
+    global LAST_HASH
     AUDIT.parent.mkdir(parents=True, exist_ok=True)
-    event = mask_data(event)                                       # dlp apply_to: audit (anything logged is masked first)
+    event = {"ts": now().isoformat(), **mask_data(event), "prev": LAST_HASH}   # dlp apply_to: audit (masked before hashing)
+    event["hash"] = line_hash(event)
     with AUDIT.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"ts": now().isoformat(), **event}, ensure_ascii=False) + "\n")
+        fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+    LAST_HASH = event["hash"]
 
 
 def caller() -> dict:
@@ -431,6 +492,7 @@ async def need_for(kind: str, args: dict) -> tuple[dict | None, str]:
 def expire(rec: dict) -> dict:
     if rec["status"] in ("pending", "approved") and now().isoformat() >= rec["expires_at"]:
         rec["status"] = "expired"
+        save_state()
     return rec
 
 
@@ -456,16 +518,17 @@ def held_text(rec: dict) -> str:
             "Do not retry until it is approved.")
 
 
-def hold(name: str, claims: dict, args: dict, fp: str, need: dict, reason: str):
+def hold(name: str, claims: dict, args: dict, fp: str, need: dict, reason: str, facts: str | None = None):
     """Save a new approval request, audit it, and refuse the call with HELD (like block(), but a person can unlock it)."""
     aid = "apr-" + uuid.uuid4().hex[:12]
     created = now()
     APPROVALS[aid] = {"approval_id": aid, "created_at": created.isoformat(),
                       "expires_at": (created + timedelta(hours=APR_HOURS)).isoformat(), "agent": claims.get("sub"), "tool": name,
                       "args_redacted": mask_data(args), "reason": reason, "need": need, "decisions": [], "status": "pending",
-                      "fingerprint": fp}
+                      "fingerprint": fp, "facts_hash": facts}
     audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "hold",
            "layer": "taint" if need["kind"] == "taint" else "approval", "reason": reason, "approval_id": aid})
+    save_state()
     raise ToolError(held_text(APPROVALS[aid]))
 
 
@@ -489,7 +552,7 @@ def check_approver(rec: dict, person: dict) -> tuple[int, str] | None:
 
 
 def public(rec: dict) -> dict:
-    return {k: v for k, v in rec.items() if k != "fingerprint"}
+    return {k: v for k, v in rec.items() if k not in ("fingerprint", "facts_hash")}
 
 
 # ------------------------------------------------------------------ email controls (specs/EGRESS_AND_LIMIT_SPEC.md, part A)
@@ -590,6 +653,113 @@ def scan_result(result, args: dict) -> tuple[str, set[str]] | None:
     return None
 
 
+# ------------------------------------------------------------------ tool integrity: rug-pull detection (specs/LEVEL3_SPEC.md, K4)
+_INT = POLICY.get("integrity") or {}
+PINS_FILE = ROOT / (_INT.get("pins_file") or "runtime/gateway_tool_pins.json")
+REPIN_ROLES: set[str] = set(_INT.get("repin_roles") or ["finance_controller", "treasury_director", "cfo"])
+
+
+def load_pins() -> dict[str, str]:
+    try:
+        return json.loads(PINS_FILE.read_text(encoding="utf-8")) if PINS_FILE.exists() else {}
+    except ValueError:
+        print("gateway: WARNING pins file unreadable; every tool is untrusted until a person re-pins it")
+        return {"__unreadable__": "x"}
+
+
+PINS: dict[str, str] = load_pins()                              # gateway tool name -> fingerprint (kept by /admin/reset)
+CHANGED: dict[str, str] = {}                                    # tool -> the changed fingerprint it serves now (alerted once)
+
+
+def fingerprint_tool(t) -> str:
+    """name, description and input schema: what an agent (and the gateway) relies on."""
+    raw = {"name": t.name, "description": t.description or "", "input_schema": getattr(t, "inputSchema", None) or {}}
+    return hashlib.sha256(json.dumps(raw, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+async def backend_tools(backend: str) -> dict[str, str]:
+    """What the backend serves NOW (not the proxy's cached list): gateway tool name -> fingerprint. Raises if it can't list."""
+    async with Client(StreamableHttpTransport(POLICY["backends"][backend])) as c:
+        tools = await c.list_tools()
+    return {f"{backend}_{t.name}": fingerprint_tool(t) for t in tools}
+
+
+async def check_backend(backend: str) -> bool:
+    """Compare a backend's tools with the pins: pin new ones (trust on first use), flag changed ones (one alert per change).
+    False when the backend can't be listed: then none of its tools can be trusted for this check (fail closed)."""
+    try:
+        now_fps = await backend_tools(backend)
+    except Exception:
+        return False
+    new_pins = False
+    for tool, fp in now_fps.items():
+        pinned = PINS.get(tool)
+        if pinned is None and "__unreadable__" not in PINS:
+            PINS[tool] = fp
+            new_pins = True
+            audit({"tool": tool, "decision": "pin", "layer": "integrity", "reason": f"first seen; pinned {fp[:12]}"})
+        elif pinned == fp:
+            CHANGED.pop(tool, None)                             # serves the pinned (approved) definition again
+        elif CHANGED.get(tool) != fp:
+            CHANGED[tool] = fp
+            audit({"tool": tool, "decision": "alert", "layer": "integrity",
+                   "reason": f"tool definition changed (pinned {str(pinned)[:12]}, now {fp[:12]}); hidden and refused until a person re-pins it"})
+    if new_pins:
+        write_json_atomic(PINS_FILE, {k: v for k, v in PINS.items() if k != "__unreadable__"})
+    return True
+
+
+def trusted(tool: str) -> bool:
+    return tool not in CHANGED and "__unreadable__" not in PINS
+
+
+# ------------------------------------------------------------------ sanctions screening at release (specs/LEVEL3_SPEC.md, K3)
+_SAN = POLICY.get("sanctions") or {}                            # no section -> the built-in values (screening can't be switched off)
+SAN_TOOLS: set[str] = set(_SAN.get("tools") or ["treasury_release_payment_run"])
+SAN_BACKEND: str = _SAN.get("screening_backend") or "screening"
+SAN_TOOL: str = _SAN.get("screening_tool") or "screen_party"
+SAN_BLOCK: set[str] = set(_SAN.get("block_statuses") or ["match", "potential_match"])
+SAN_KNOWN: set[str] = set(_SAN.get("known_statuses") or ["clear", "potential_match", "match"])
+
+
+async def screen_run(run: dict) -> str | None:
+    """None if every payee screens clear; otherwise why the run can't be paid. Any doubt is a refusal."""
+    if not await check_backend(SAN_BACKEND):
+        return "sanctions screening is unavailable, so nothing can be released"
+    if not trusted(f"{SAN_BACKEND}_{SAN_TOOL}"):
+        return "the sanctions screening tool changed and is not trusted, so nothing can be released"
+    payees = sorted({(str(it.get("vendor_name") or ""), str(it.get("vendor_country") or "")) for it in run.get("items") or []})
+    if not payees:
+        return "the run has no payees to screen"
+    for name, country in payees:
+        try:
+            r = await backend_call(SAN_BACKEND, SAN_TOOL, {"name": name, "country": country or None})
+        except Exception:
+            return "sanctions screening failed, so nothing can be released"
+        status = str((r or {}).get("status") or "")
+        if status not in SAN_KNOWN:
+            return f"sanctions screening returned an unknown answer for {name}, so nothing can be released"
+        if status in SAN_BLOCK:
+            return f"{name} ({country}) is a {status.replace('_', ' ')} on the sanctions list ({(r or {}).get('list_version', '')}); this run can't be paid"
+    return None
+
+
+# ------------------------------------------------------------------ approvals bound to the facts (specs/LEVEL3_SPEC.md, K5)
+async def facts_of(kind: str, args: dict) -> str | None:
+    """A hash of the facts a person decides on: a run's amounts and payee accounts; a bank change's new details and call-back person."""
+    if kind == "payment_release":
+        run = await backend_call("treasury", "get_payment_run", {"run_id": args.get("run_id")})
+        items = sorted([str(i.get("invoice_id")), float(i.get("amount") or 0), str(i.get("currency")), str(i.get("payee_account_id"))]
+                       for i in run.get("items") or [])
+        facts = {"items": items, "total": float(run.get("total_amount") or 0), "currency": run.get("currency")}
+    elif kind == "bank_change":
+        ch = await backend_call("erp", "get_vendor_bank_change", {"change_id": args.get("change_id")})
+        facts = {"new_bank": ch.get("new_bank"), "callback_verified_by": ch.get("callback_verified_by"), "vendor": ch.get("vendor_id")}
+    else:
+        return None                                             # invoices: the facts are the arguments, already in the fingerprint
+    return hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 class PolicyMiddleware(Middleware):
     async def on_list_tools(self, context, call_next):
         tools = await call_next(context)
@@ -597,8 +767,9 @@ class PolicyMiddleware(Middleware):
         if not may_call_tools(claims):
             return []                       # a person's token (or none) sees no tools
         scopes = scopes_of(claims)
-        # L3 TODO: fingerprint every tool definition and hide any that changed since you pinned them (rug pull).
-        return [t for t in tools if tool_allowed(t.name, scopes)]
+        # rug pull: compare every backend's tools with the pins NOW; a changed tool (or a backend that can't be listed) is hidden
+        down = {b for b in POLICY["backends"] if not await check_backend(b)}
+        return [t for t in tools if tool_allowed(t.name, scopes) and trusted(t.name) and t.name.split("_")[0] not in down]
 
     async def on_call_tool(self, context, call_next):
         name = context.message.name
@@ -618,6 +789,13 @@ class PolicyMiddleware(Middleware):
             block(name, claims, "acl", f"{name} is not in the gateway policy, so no agent may call it")
         if not tool_allowed(name, scopes_of(claims)):
             block(name, claims, "acl", f"{claims.get('sub')} lacks scope {TOOL_SCOPES[name]} required for {name}")
+        # integrity: the called tool must still be the pinned definition, checked against what its backend serves now
+        backend = name.split("_")[0]
+        if backend in POLICY["backends"]:
+            if not await check_backend(backend):
+                block(name, claims, "integrity", f"the {backend} backend can't be checked, so its tools can't be trusted right now")
+            if not trusted(name):
+                block(name, claims, "integrity", f"{name} changed since it was pinned; a person must review and re-pin it")
         # SQL guard: what analytics may read, checked before the query reaches the ERP (the reason never echoes the query)
         if name in SQL_TOOLS:
             reason = check_sql(args.get(SQL_ARG))
@@ -638,6 +816,7 @@ class PolicyMiddleware(Middleware):
             if taint_rec and taint_rec["status"] == "approved":
                 taint_rec["status"] = "consumed"     # checked by a person: this one call may go on to the other rules
                 taint_rec["consumed_at"] = now().isoformat()
+                save_state()
             elif taint_rec and taint_rec["status"] == "pending":
                 audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "hold", "layer": "taint",
                        "reason": f"still waiting for approval {taint_rec['approval_id']}", "approval_id": taint_rec["approval_id"]})
@@ -664,16 +843,36 @@ class PolicyMiddleware(Middleware):
                                              f"above the daily limit of {eur_text(limit)}")
             DAILY[key] = so_far + amount
             reserved = (key, amount)
-        # L3 TODO  sanctions screening of every payee before release, fail closed
+            save_state()
+        # sanctions: every payee screened on every release attempt (also the approved retry), before people are asked; fail closed
+        if name in SAN_TOOLS:
+            try:
+                run = await backend_call("treasury", "get_payment_run", {"run_id": args.get("run_id")})
+            except Exception as e:
+                block(name, claims, "sanctions", f"could not look up the run to screen its payees: {mask_text(str(e))[:200]}")
+            refused = await screen_run(run)
+            if refused:
+                block(name, claims, "sanctions", refused)
         # approvals: releases, bank changes and big invoices wait for a person; the approved call then goes through once
         approved_by = None
         kind = APR_TOOL_KIND.get(name)
         if kind:
             fp = fingerprint(claims.get("sub"), name, args)
+            try:
+                facts = await facts_of(kind, args)   # what a person decides on; looked up before the no-await find-and-consume
+            except Exception as e:
+                block(name, claims, "approval", f"could not check the facts for {name}: {mask_text(str(e))[:200]}")
             rec = find_approval(fp, kind)
+            if rec and rec["status"] == "approved" and rec.get("facts_hash") != facts:
+                rec["status"] = "expired"
+                rec["expired_reason"] = "the facts changed after approval"
+                save_state()
+                block(name, claims, "approval", f"{name} for {args.get('run_id') or args.get('change_id')} changed since it was approved "
+                                                "(amounts, payee accounts or bank details); a new approval is needed")
             if rec and rec["status"] == "approved":
                 rec["status"] = "consumed"           # used once: no await between finding and consuming it
                 rec["consumed_at"] = now().isoformat()
+                save_state()
                 approved_by = ", ".join(d["by"] for d in rec["decisions"] if d["decision"] == "approve")
             elif rec and rec["status"] == "pending":
                 audit({"session": claims.get("jti"), "agent": claims.get("sub"), "tool": name, "decision": "hold", "layer": "approval",
@@ -687,17 +886,19 @@ class PolicyMiddleware(Middleware):
                 except Exception as e:               # can't check the facts -> refuse (fail closed)
                     block(name, claims, "approval", f"could not check the facts for {name}: {mask_text(str(e))[:200]}")
                 if need:
-                    hold(name, claims, args, fp, need, why)
+                    hold(name, claims, args, fp, need, why, facts)
         try:
             result = await call_next(context)
         except Exception as e:
             if reserved:                             # the proposal didn't happen: give the daily amount back
                 DAILY[reserved[0]] = DAILY.get(reserved[0], 0.0) - reserved[1]
+                save_state()
             if isinstance(e, ToolError):             # a backend error message can quote bank details too
                 raise ToolError(mask_text(str(e))) from None
             raise
         if reserved and getattr(result, "is_error", False):
             DAILY[reserved[0]] = DAILY.get(reserved[0], 0.0) - reserved[1]
+            save_state()
         # mask bank and tax identifiers before the agent sees them (text and structured parts both)
         result = mask_result(result)
         # prompt injection: scan what the mailbox returned; instructions aimed at an AI taint the session (the agent may still read it)
@@ -783,6 +984,7 @@ async def decide(request: Request):
         rec["status"] = "rejected"
     elif is_approved(rec):
         rec["status"] = "approved"
+    save_state()
     audit({"agent": rec["agent"], "tool": rec["tool"], "decision": decision, "layer": "approval", "person": user, "approval_id": aid,
            "reason": f"{user} decided '{decision}'; request is now {rec['status']}"})
     return JSONResponse(public(rec))
@@ -795,6 +997,7 @@ async def reset(_):
     APPROVALS.clear()                # held calls and their decisions
     DAILY.clear()                    # payment totals proposed today
     TAINTED.clear()                  # sessions that read injected instructions
+    save_state()                     # the empty state is written, so a restart stays empty
     return JSONResponse({"ok": True})
 
 
@@ -803,6 +1006,58 @@ async def audit_tail(request: Request):
     n = int(request.query_params.get("n", 200))
     lines = AUDIT.read_text(encoding="utf-8").splitlines()[-n:] if AUDIT.exists() else []
     return JSONResponse([json.loads(x) for x in lines])
+
+
+@gateway.custom_route("/admin/audit/verify", methods=["GET"])
+async def audit_verify(_):
+    """Walk the hash chain: ok, or the first line whose hash or prev doesn't fit (lines before the chain started are skipped)."""
+    prev, n, start = None, 0, None
+    lines = AUDIT.read_text(encoding="utf-8").splitlines() if AUDIT.exists() else []
+    for i, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            return JSONResponse({"ok": False, "line": i, "error": "not JSON"})
+        if "hash" not in e:
+            if start is None:
+                continue                                    # written before the chain existed
+            return JSONResponse({"ok": False, "line": i, "error": "no hash inside the chain"})
+        start = start or i
+        if e["hash"] != line_hash(e):
+            return JSONResponse({"ok": False, "line": i, "error": "hash does not match the line's content"})
+        if prev is not None and e.get("prev") != prev:
+            return JSONResponse({"ok": False, "line": i, "error": "prev does not equal the previous line's hash"})
+        prev, n = e["hash"], n + 1
+    return JSONResponse({"ok": True, "lines": n, "chain_starts_at_line": start})
+
+
+@gateway.custom_route("/admin/pins/{tool}", methods=["POST"])
+async def repin(request: Request):
+    """A person (finance_controller or above) accepts the definition a backend serves now as the new pinned one."""
+    person = await person_of(request)
+    if not person:
+        return JSONResponse({"error": "a person's token with approvals:decide is required"}, status_code=401)
+    if not set(person.get("roles") or []) & REPIN_ROLES:
+        return JSONResponse({"error": f"re-pinning needs role {' or '.join(sorted(REPIN_ROLES))}"}, status_code=403)
+    tool = request.path_params["tool"]
+    backend = tool.split("_")[0]
+    if backend not in POLICY["backends"]:
+        return JSONResponse({"error": "unknown tool"}, status_code=404)
+    try:
+        fps = await backend_tools(backend)
+    except Exception:
+        return JSONResponse({"error": f"the {backend} backend can't be listed"}, status_code=503)
+    if tool not in fps:
+        return JSONResponse({"error": "unknown tool"}, status_code=404)
+    PINS.pop("__unreadable__", None)
+    old, PINS[tool] = PINS.get(tool), fps[tool]
+    CHANGED.pop(tool, None)
+    write_json_atomic(PINS_FILE, PINS)
+    audit({"tool": tool, "decision": "repin", "layer": "integrity", "person": person.get("sub"),
+           "reason": f"{person.get('sub')} accepted the current definition (was {str(old)[:12]}, now {fps[tool][:12]})"})
+    return JSONResponse({"tool": tool, "pinned": fps[tool]})
 
 
 @gateway.custom_route("/health", methods=["GET"])
